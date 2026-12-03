@@ -17,6 +17,7 @@ var (
 	_ eventsourcing.EventStore        = (*EventStore)(nil)
 	_ eventsourcing.GlobalReader      = (*EventStore)(nil)
 	_ eventsourcing.CorrelationLoader = (*EventStore)(nil)
+	_ eventsourcing.BackwardReader    = (*EventStore)(nil)
 )
 
 // EventStore is an in-memory [eventsourcing.EventStore] intended for tests
@@ -96,6 +97,48 @@ func (m *EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourci
 		}
 	}
 	res.AtEnd = res.Next >= uint64(len(m.global))
+	return res, nil
+}
+
+// ReadAllBackwards implements [eventsourcing.BackwardReader], walking the
+// slice ReadAll reads from the other way.
+func (m *EventStore) ReadAllBackwards(ctx context.Context, before uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return eventsourcing.ReadResult{}, err
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 500
+	}
+	types := make(map[string]bool, len(opts.EventTypes))
+	for _, t := range opts.EventTypes {
+		types[t] = true
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	end := uint64(len(m.global)) // the newest position to read
+	if before > 0 && before-1 < end {
+		end = before - 1
+	}
+	res := eventsourcing.ReadResult{Next: before, AtEnd: true}
+	for pos := end; pos > 0; pos-- {
+		rec := m.global[pos-1]
+		res.Next = pos
+		if !matches(rec, types, opts.StreamPrefixes) {
+			continue
+		}
+		env, err := rec.envelope()
+		if err != nil {
+			return eventsourcing.ReadResult{}, fmt.Errorf("read all before %d: %w", before, err)
+		}
+		res.Events = append(res.Events, env)
+		if len(res.Events) == limit {
+			res.AtEnd = pos == 1
+			break
+		}
+	}
 	return res, nil
 }
 

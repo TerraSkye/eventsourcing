@@ -15,6 +15,12 @@ release may break the API; every break is listed under **Breaking**.
   on the tenant and the aggregate, so one tenant's commands no longer wait
   behind another tenant's on the same shard. Existing calls to
   `NewCommandBus` are unchanged.
+- `BackwardReader`, an optional interface for a `GlobalReader` that can
+  also read its global log newest first, with `ReadAllBackwards`, and
+  `eventsourcingtest.BackwardReaderAcceptanceTest` to check one.
+- The memory, `postgres`, `sqlite` and `kurrentdb` event stores implement
+  `BackwardReader`. In Postgres and SQLite the read is one
+  `ORDER BY id DESC` query with the filters in SQL.
 
 ### Fixed
 
@@ -27,6 +33,11 @@ release may break the API; every break is listed under **Breaking**.
   wrote at the same moment: the command failed, or the projection segment
   stalled. Nothing changes for a database from `Open`. The package
   documentation now describes using another driver.
+- `dashboard`: the events view failed on KurrentDB with `InvalidPosition`
+  (#300). It read from the head minus the page size, but a KurrentDB
+  position is a byte offset, so that usually fell in the middle of a
+  record. The view now reads newest first with `BackwardReader` when the
+  store implements it, and uses the old window only for stores without it.
 
 ## [0.6.0] - 2026-11-20
 

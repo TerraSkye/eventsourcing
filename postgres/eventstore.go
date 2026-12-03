@@ -22,6 +22,7 @@ var (
 	_ eventsourcing.EventStore        = (*EventStore)(nil)
 	_ eventsourcing.GlobalReader      = (*EventStore)(nil)
 	_ eventsourcing.CorrelationLoader = (*EventStore)(nil)
+	_ eventsourcing.BackwardReader    = (*EventStore)(nil)
 )
 
 // appendLockKey is the two-key advisory lock every Save takes before it
@@ -365,6 +366,56 @@ func (s *EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourci
 		res.Next = res.Events[len(res.Events)-1].GlobalPosition
 		res.AtEnd = res.Next >= head
 	}
+	return res, nil
+}
+
+// ReadAllBackwards implements [eventsourcing.BackwardReader], with the same
+// filters as ReadAll. Appends commit in id order, so the rows below any
+// visible id are as final as ReadAll needs them to be.
+func (s *EventStore) ReadAllBackwards(ctx context.Context, before uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	if before > math.MaxInt64 {
+		return eventsourcing.ReadResult{}, fmt.Errorf("%w: read all before %d", eventsourcing.ErrInvalidRevision, before)
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 500
+	}
+	types := opts.EventTypes
+	if types == nil {
+		types = []string{}
+	}
+	prefixes := opts.StreamPrefixes
+	if prefixes == nil {
+		prefixes = []string{}
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, event_id, stream_id, stream_position, event_type, payload, metadata, occurred_at, correlation_id, causation_id
+		FROM events
+		WHERE ($1::bigint = 0 OR id < $1::bigint)
+		  AND (cardinality($2::text[]) = 0 OR event_type = ANY($2::text[]))
+		  AND (cardinality($3::text[]) = 0 OR EXISTS (
+		        SELECT 1 FROM unnest($3::text[]) AS p WHERE starts_with(stream_id, p)))
+		ORDER BY id DESC
+		LIMIT $4`, int64(before), types, prefixes, limit)
+	if err != nil {
+		return eventsourcing.ReadResult{}, fmt.Errorf("read all backwards: %w", err)
+	}
+	defer rows.Close()
+	res := eventsourcing.ReadResult{Next: before}
+	for rows.Next() {
+		env, err := scanEnvelope(rows)
+		if err != nil {
+			return eventsourcing.ReadResult{}, fmt.Errorf("read all backwards: %w", err)
+		}
+		res.Events = append(res.Events, env)
+		res.Next = env.GlobalPosition
+	}
+	if err := rows.Err(); err != nil {
+		return eventsourcing.ReadResult{}, fmt.Errorf("read all backwards: %w", err)
+	}
+	// A full page stops at its oldest event; anything less means every row
+	// down to the start of the log was scanned.
+	res.AtEnd = len(res.Events) < limit
 	return res, nil
 }
 

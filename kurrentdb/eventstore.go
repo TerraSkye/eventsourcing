@@ -20,8 +20,9 @@ import (
 )
 
 var (
-	_ eventsourcing.EventStore   = (*EventStore)(nil)
-	_ eventsourcing.GlobalReader = (*EventStore)(nil)
+	_ eventsourcing.EventStore     = (*EventStore)(nil)
+	_ eventsourcing.GlobalReader   = (*EventStore)(nil)
+	_ eventsourcing.BackwardReader = (*EventStore)(nil)
 )
 
 // EventStore is a KurrentDB-backed [eventsourcing.EventStore] that also
@@ -402,6 +403,33 @@ const scanLimit = 4096
 // KurrentDB only makes a position readable once everything before it is,
 // so reading $all is gap-free without further work.
 func (e EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	var from kurrentdb.AllPosition = kurrentdb.Start{}
+	if after > 0 {
+		// KurrentDB includes the record at the position it is asked to read
+		// from; records up to after are skipped by scanAll.
+		from = kurrentdb.Position{Commit: after, Prepare: after}
+	}
+	return e.scanAll(ctx, "read all", kurrentdb.Forwards, from, after, opts)
+}
+
+// ReadAllBackwards implements [eventsourcing.BackwardReader] over $all,
+// newest first, skipping the records ReadAll skips. before must be 0 or a
+// GlobalPosition this store returned: in KurrentDB a position is a byte
+// offset in the transaction log, and any other value is rejected by the
+// server.
+func (e EventStore) ReadAllBackwards(ctx context.Context, before uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	var from kurrentdb.AllPosition = kurrentdb.End{}
+	if before > 0 {
+		from = kurrentdb.Position{Commit: before, Prepare: before}
+	}
+	return e.scanAll(ctx, "read all backwards", kurrentdb.Backwards, from, before, opts)
+}
+
+// scanAll reads one page of $all in direction dir, starting at from, for
+// ReadAll and ReadAllBackwards. Records at or beyond bound in the read
+// direction are skipped, so the page starts strictly past bound; a bound
+// of 0 skips nothing.
+func (e EventStore) scanAll(ctx context.Context, op string, dir kurrentdb.Direction, from kurrentdb.AllPosition, bound uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 500
@@ -410,12 +438,9 @@ func (e EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourcin
 	for _, t := range opts.EventTypes {
 		types[t] = true
 	}
-
-	var from kurrentdb.AllPosition = kurrentdb.Start{}
-	if after > 0 {
-		// KurrentDB includes the record at the position it is asked to read
-		// from; records up to after are skipped below.
-		from = kurrentdb.Position{Commit: after, Prepare: after}
+	skip := func(pos uint64) bool { return pos <= bound }
+	if dir == kurrentdb.Backwards {
+		skip = func(pos uint64) bool { return bound > 0 && pos >= bound }
 	}
 
 	// Read without a count (see readToEnd) and stop by closing the stream,
@@ -423,15 +448,15 @@ func (e EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourcin
 	// be told apart from running out of budget.
 	scan := max(limit, scanLimit)
 	streamer, err := e.client.ReadAll(ctx, kurrentdb.ReadAllOptions{
-		Direction: kurrentdb.Forwards,
+		Direction: dir,
 		From:      from,
 	}, readToEnd)
 	if err != nil {
-		return eventsourcing.ReadResult{}, mapError("read all", err)
+		return eventsourcing.ReadResult{}, mapError(op, err)
 	}
 	defer streamer.Close()
 
-	res := eventsourcing.ReadResult{Next: after}
+	res := eventsourcing.ReadResult{Next: bound}
 	scanned := 0
 	for {
 		kEvent, err := streamer.Recv()
@@ -440,10 +465,10 @@ func (e EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourcin
 			return res, nil
 		}
 		if err != nil {
-			return eventsourcing.ReadResult{}, mapError("read all", err)
+			return eventsourcing.ReadResult{}, mapError(op, err)
 		}
 		rec := kEvent.Event
-		if rec.Position.Commit <= after {
+		if skip(rec.Position.Commit) {
 			continue
 		}
 		scanned++
@@ -463,7 +488,7 @@ func (e EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourcin
 		}
 		env, err := toEnvelope(rec)
 		if err != nil {
-			return eventsourcing.ReadResult{}, fmt.Errorf("read all: %w", err)
+			return eventsourcing.ReadResult{}, fmt.Errorf("%s: %w", op, err)
 		}
 		res.Events = append(res.Events, env)
 	}

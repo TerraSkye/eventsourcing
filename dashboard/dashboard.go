@@ -125,7 +125,9 @@ func WithAllowedHosts(hosts ...string) Option {
 // newest first, filtered by event type and stream prefix. If reader also
 // implements [eventsourcing.CorrelationLoader], each event links to its
 // correlation chain: every event it belongs with, across all streams, drawn
-// as a tree of what caused what.
+// as a tree of what caused what. If reader implements
+// [eventsourcing.BackwardReader], the view reads the log newest first with
+// it; a store whose positions are not dense, such as KurrentDB's, needs to.
 //
 // The view shows every event's payload and metadata to anyone who can open
 // the dashboard.

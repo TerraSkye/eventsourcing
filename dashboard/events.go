@@ -19,6 +19,10 @@ const (
 	// maxEventScan caps how many positions one events request scans looking
 	// for matches, so a filter that matches rarely cannot read the whole log.
 	maxEventScan = 100_000
+	// maxEventReads caps the ReadAllBackwards calls one events request makes
+	// for the same reason, on a store that implements
+	// eventsourcing.BackwardReader.
+	maxEventReads = 25
 )
 
 // eventView is one event as the page shows it.
@@ -110,16 +114,29 @@ func (d *Dashboard) serveEventList(w http.ResponseWriter, r *http.Request) {
 }
 
 // readBackwards reads the newest limit events matching opts before position
-// before, or before the end of the log when before is 0. A GlobalReader
-// only reads forwards, so it reads a window that ends at before, and
+// before, or before the end of the log when before is 0.
+//
+// When reader implements eventsourcing.BackwardReader, it reads newest
+// first with it. Otherwise it reads a window that ends at before, and
 // widens the window until it holds limit matches, reaches the start of the
-// log or has scanned maxEventScan positions.
+// log or has scanned maxEventScan positions. The window assumes positions
+// are dense; it is not used on a store whose positions are not, such as
+// KurrentDB, where a position below the head is rarely a record boundary.
 func readBackwards(ctx context.Context, reader eventsourcing.GlobalReader, before uint64, limit int, opts eventsourcing.ReadOptions) (eventsPage, error) {
 	head, err := reader.Head(ctx)
 	if err != nil {
 		return eventsPage{}, err
 	}
 	page := eventsPage{Head: head, Events: []eventView{}}
+	if br, ok := reader.(eventsourcing.BackwardReader); ok {
+		if head == 0 {
+			return page, nil
+		}
+		if before > head {
+			before = 0 // from the head
+		}
+		return readNewestFirst(ctx, br, page, before, limit, opts)
+	}
 	end := head // the last position to read
 	if before > 0 && before-1 < head {
 		end = before - 1
@@ -159,6 +176,37 @@ func readBackwards(ctx context.Context, reader eventsourcing.GlobalReader, befor
 		page.Events = append(page.Events, newEventView(found[i]))
 	}
 	return page, nil
+}
+
+// readNewestFirst fills page with up to limit events matching opts before
+// position before (0: the head), reading reader newest first until the page
+// is full, the read reaches the start of the log or it has made
+// maxEventReads reads.
+func readNewestFirst(ctx context.Context, reader eventsourcing.BackwardReader, page eventsPage, before uint64, limit int, opts eventsourcing.ReadOptions) (eventsPage, error) {
+	for reads := 1; ; reads++ {
+		opts.Limit = limit - len(page.Events)
+		res, err := reader.ReadAllBackwards(ctx, before, opts)
+		if err != nil {
+			return eventsPage{}, err
+		}
+		for _, env := range res.Events {
+			page.Events = append(page.Events, newEventView(env))
+		}
+		switch {
+		case len(page.Events) >= limit:
+			page.Events = page.Events[:limit]
+			page.Older = page.Events[limit-1].Position
+		case res.AtEnd || res.Next == 0 || (before != 0 && res.Next >= before):
+			// Nothing older, or a reader that made no progress.
+		case reads == maxEventReads:
+			page.Older = res.Next
+			page.Scanned = res.Next
+		default:
+			before = res.Next
+			continue
+		}
+		return page, nil
+	}
 }
 
 // readRange returns the events matching opts with a position in
