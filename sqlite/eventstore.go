@@ -18,6 +18,7 @@ var (
 	_ eventsourcing.EventStore        = (*EventStore)(nil)
 	_ eventsourcing.GlobalReader      = (*EventStore)(nil)
 	_ eventsourcing.CorrelationLoader = (*EventStore)(nil)
+	_ eventsourcing.BackwardReader    = (*EventStore)(nil)
 )
 
 // defaultReadLimit is the page size ReadAll uses when ReadOptions.Limit is
@@ -278,11 +279,55 @@ func (s *EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourci
 		return res, nil
 	}
 
-	var (
-		where strings.Builder
-		args  = []any{int64(after), int64(head)}
-	)
-	where.WriteString(" WHERE id > ? AND id <= ?")
+	where, args := filterSQL(" WHERE id > ? AND id <= ?", []any{int64(after), int64(head)}, opts)
+	args = append(args, limit)
+
+	res.Events, err = s.query(ctx, selectEvents+where+" ORDER BY id LIMIT ?", args...)
+	if err != nil {
+		return eventsourcing.ReadResult{}, fmt.Errorf("read all: %w", err)
+	}
+
+	// A full page may stop short of the head; anything less means every
+	// row up to the head was scanned.
+	if len(res.Events) == limit {
+		res.Next = res.Events[len(res.Events)-1].GlobalPosition
+		res.AtEnd = res.Next >= head
+	}
+	return res, nil
+}
+
+// ReadAllBackwards implements [eventsourcing.BackwardReader], with the same
+// filters as ReadAll.
+func (s *EventStore) ReadAllBackwards(ctx context.Context, before uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	if before > math.MaxInt64 {
+		return eventsourcing.ReadResult{}, fmt.Errorf("%w: read all before %d", eventsourcing.ErrInvalidRevision, before)
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = defaultReadLimit
+	}
+	where, args := filterSQL(" WHERE (? = 0 OR id < ?)", []any{int64(before), int64(before)}, opts)
+	args = append(args, limit)
+
+	envs, err := s.query(ctx, selectEvents+where+" ORDER BY id DESC LIMIT ?", args...)
+	if err != nil {
+		return eventsourcing.ReadResult{}, fmt.Errorf("read all backwards: %w", err)
+	}
+	// A full page stops at its oldest event; anything less means every row
+	// down to the start of the log was scanned.
+	res := eventsourcing.ReadResult{Events: envs, Next: before, AtEnd: len(envs) < limit}
+	if len(envs) > 0 {
+		res.Next = envs[len(envs)-1].GlobalPosition
+	}
+	return res, nil
+}
+
+// filterSQL returns the WHERE clause cond, whose placeholders take args,
+// extended with the conditions for opts' filters, and the arguments for
+// all of it.
+func filterSQL(cond string, args []any, opts eventsourcing.ReadOptions) (string, []any) {
+	var where strings.Builder
+	where.WriteString(cond)
 	if len(opts.EventTypes) > 0 {
 		where.WriteString(" AND event_type IN (" + placeholders(len(opts.EventTypes)) + ")")
 		for _, t := range opts.EventTypes {
@@ -300,20 +345,7 @@ func (s *EventStore) ReadAll(ctx context.Context, after uint64, opts eventsourci
 		}
 		where.WriteString(")")
 	}
-	args = append(args, limit)
-
-	res.Events, err = s.query(ctx, selectEvents+where.String()+" ORDER BY id LIMIT ?", args...)
-	if err != nil {
-		return eventsourcing.ReadResult{}, fmt.Errorf("read all: %w", err)
-	}
-
-	// A full page may stop short of the head; anything less means every
-	// row up to the head was scanned.
-	if len(res.Events) == limit {
-		res.Next = res.Events[len(res.Events)-1].GlobalPosition
-		res.AtEnd = res.Next >= head
-	}
-	return res, nil
+	return where.String(), args
 }
 
 // Head implements [eventsourcing.GlobalReader]: the highest id in the events table,

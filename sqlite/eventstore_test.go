@@ -51,6 +51,15 @@ func TestGlobalReaderAcceptance(t *testing.T) {
 	}
 }
 
+func TestBackwardReaderAcceptance(t *testing.T) {
+	for _, d := range databases {
+		t.Run(d.name, func(t *testing.T) {
+			store := sqlite.NewEventStore(openDB(t, d.path(t)))
+			eventsourcingtest.BackwardReaderAcceptanceTest(t, store, store)
+		})
+	}
+}
+
 func TestCorrelationLoaderAcceptance(t *testing.T) {
 	for _, d := range databases {
 		t.Run(d.name, func(t *testing.T) {

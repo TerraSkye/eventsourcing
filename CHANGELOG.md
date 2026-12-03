@@ -7,6 +7,23 @@ release may break the API; every break is listed under **Breaking**.
 
 ## [Unreleased]
 
+### Added
+
+- `BackwardReader`, an optional interface for a `GlobalReader` that can
+  also read its global log newest first, with `ReadAllBackwards`, and
+  `eventsourcingtest.BackwardReaderAcceptanceTest` to check one.
+- The memory, `postgres`, `sqlite` and `kurrentdb` event stores implement
+  `BackwardReader`. In Postgres and SQLite the read is one
+  `ORDER BY id DESC` query with the filters in SQL.
+
+### Fixed
+
+- `dashboard`: the events view failed on KurrentDB with `InvalidPosition`
+  (#300). It read from the head minus the page size, but a KurrentDB
+  position is a byte offset, so that usually fell in the middle of a
+  record. The view now reads newest first with `BackwardReader` when the
+  store implements it, and uses the old window only for stores without it.
+
 ## [0.6.0] - 2026-11-20
 
 ### Breaking

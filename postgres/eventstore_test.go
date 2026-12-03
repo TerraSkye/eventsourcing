@@ -352,6 +352,11 @@ func TestGlobalReaderAcceptance(t *testing.T) {
 	eventsourcingtest.GlobalReaderAcceptanceTest(t, store, store)
 }
 
+func TestBackwardReaderAcceptance(t *testing.T) {
+	store := postgres.NewEventStore(newPool(t))
+	eventsourcingtest.BackwardReaderAcceptanceTest(t, store, store)
+}
+
 func TestCorrelationLoaderAcceptance(t *testing.T) {
 	store := postgres.NewEventStore(newPool(t))
 	eventsourcingtest.CorrelationLoaderAcceptanceTest(t, store, store)

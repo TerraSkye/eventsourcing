@@ -860,6 +860,13 @@ func TestGlobalReaderAcceptance(t *testing.T) {
 	eventsourcingtest.GlobalReaderAcceptanceTest(t, store, store)
 }
 
+func TestBackwardReaderAcceptance(t *testing.T) {
+	store := memory.NewEventStore()
+	t.Cleanup(func() { store.Close() })
+
+	eventsourcingtest.BackwardReaderAcceptanceTest(t, store, store)
+}
+
 func TestCorrelationLoaderAcceptance(t *testing.T) {
 	store := memory.NewEventStore()
 	t.Cleanup(func() { store.Close() })
