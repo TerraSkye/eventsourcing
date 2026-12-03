@@ -1,6 +1,7 @@
 package dashboard_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -135,6 +136,146 @@ func TestEventList_Filters(t *testing.T) {
 
 	getJSON(t, d, fmt.Sprintf("/api/events?limit=3&type=dashboard_test.Tocked&stream=order-&before=%d", page.Older), http.StatusOK, &page)
 	if got, want := page.positions(), []uint64{4}; !slices.Equal(got, want) || page.Older != 0 {
+		t.Errorf("older page = %v, older %d, want %v and nothing older", got, page.Older, want)
+	}
+}
+
+// sparseLog is a log whose positions are byte offsets, as in KurrentDB:
+// they are far apart, and reading from anything but 0 or a position it
+// handed out fails, the way KurrentDB answers InvalidPosition.
+type sparseLog struct{ events []*eventsourcing.Envelope }
+
+func newSparseLog(n int, stream func(i int) string, tock func(i int) bool) *sparseLog {
+	l := &sparseLog{}
+	for i := range n {
+		var ev eventsourcing.Event = &ticked{ID: stream(i)}
+		if tock(i) {
+			ev = &tocked{ID: stream(i)}
+		}
+		l.events = append(l.events, &eventsourcing.Envelope{
+			EventID: uuid.New(), StreamID: stream(i), Event: ev, Version: 1,
+			GlobalPosition: uint64(1000 + 377*i),
+		})
+	}
+	return l
+}
+
+func (l *sparseLog) check(pos uint64) error {
+	if pos == 0 || slices.ContainsFunc(l.events, func(e *eventsourcing.Envelope) bool { return e.GlobalPosition == pos }) {
+		return nil
+	}
+	return fmt.Errorf("invalid position %d", pos)
+}
+
+func matches(e *eventsourcing.Envelope, opts eventsourcing.ReadOptions) bool {
+	if len(opts.EventTypes) > 0 && !slices.Contains(opts.EventTypes, e.Event.EventType()) {
+		return false
+	}
+	return len(opts.StreamPrefixes) == 0 || slices.ContainsFunc(opts.StreamPrefixes, func(p string) bool {
+		return len(e.StreamID) >= len(p) && e.StreamID[:len(p)] == p
+	})
+}
+
+func (l *sparseLog) ReadAll(_ context.Context, after uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	if err := l.check(after); err != nil {
+		return eventsourcing.ReadResult{}, err
+	}
+	res := eventsourcing.ReadResult{Next: after, AtEnd: true}
+	for _, e := range l.events {
+		if e.GlobalPosition <= after {
+			continue
+		}
+		if opts.Limit > 0 && len(res.Events) == opts.Limit {
+			res.AtEnd = false
+			break
+		}
+		res.Next = e.GlobalPosition
+		if matches(e, opts) {
+			res.Events = append(res.Events, e)
+		}
+	}
+	return res, nil
+}
+
+// ReadAllBackwards scans at most two events a call, so the dashboard has
+// to read more than once to fill a filtered page.
+func (l *sparseLog) ReadAllBackwards(_ context.Context, before uint64, opts eventsourcing.ReadOptions) (eventsourcing.ReadResult, error) {
+	if err := l.check(before); err != nil {
+		return eventsourcing.ReadResult{}, err
+	}
+	res := eventsourcing.ReadResult{Next: before, AtEnd: true}
+	scanned := 0
+	for _, e := range slices.Backward(l.events) {
+		if before > 0 && e.GlobalPosition >= before {
+			continue
+		}
+		if scanned == 2 || (opts.Limit > 0 && len(res.Events) == opts.Limit) {
+			res.AtEnd = false
+			break
+		}
+		scanned++
+		res.Next = e.GlobalPosition
+		if matches(e, opts) {
+			res.Events = append(res.Events, e)
+		}
+	}
+	return res, nil
+}
+
+func (l *sparseLog) Head(context.Context) (uint64, error) {
+	if len(l.events) == 0 {
+		return 0, nil
+	}
+	return l.events[len(l.events)-1].GlobalPosition, nil
+}
+
+// TestEventList_ReadsBackwardsWhenPositionsAreNotDense is a regression test
+// for GitHub issue #300: on KurrentDB the events view failed with
+// InvalidPosition, because it read from head minus the page size, and a
+// KurrentDB position is a byte offset.
+func TestEventList_ReadsBackwardsWhenPositionsAreNotDense(t *testing.T) {
+	log := newSparseLog(7, func(i int) string { return fmt.Sprintf("s-%d", i) }, func(int) bool { return false })
+	d := dashboard.New(memory.NewProjectionStore(), dashboard.WithEvents(log))
+
+	var seen []uint64
+	before := uint64(0)
+	for range 10 {
+		var page eventsPage
+		getJSON(t, d, fmt.Sprintf("/api/events?limit=3&before=%d", before), http.StatusOK, &page)
+		seen = append(seen, page.positions()...)
+		if page.Older == 0 {
+			break
+		}
+		before = page.Older
+	}
+	var want []uint64
+	for _, e := range slices.Backward(log.events) {
+		want = append(want, e.GlobalPosition)
+	}
+	if !slices.Equal(seen, want) {
+		t.Errorf("paging with Older visited %v, want %v", seen, want)
+	}
+}
+
+func TestEventList_FiltersWhenReadingBackwards(t *testing.T) {
+	log := newSparseLog(20,
+		func(i int) string {
+			if i%5 == 1 {
+				return "order-1"
+			}
+			return "cart-1"
+		},
+		func(i int) bool { return i%5 == 1 })
+	d := dashboard.New(memory.NewProjectionStore(), dashboard.WithEvents(log))
+
+	var page eventsPage
+	getJSON(t, d, "/api/events?limit=3&type=dashboard_test.Tocked&stream=order-", http.StatusOK, &page)
+	pos := func(i int) uint64 { return log.events[i].GlobalPosition }
+	if got, want := page.positions(), []uint64{pos(16), pos(11), pos(6)}; !slices.Equal(got, want) {
+		t.Errorf("filtered page = %v, want %v", got, want)
+	}
+	getJSON(t, d, fmt.Sprintf("/api/events?limit=3&type=dashboard_test.Tocked&stream=order-&before=%d", page.Older), http.StatusOK, &page)
+	if got, want := page.positions(), []uint64{pos(1)}; !slices.Equal(got, want) || page.Older != 0 {
 		t.Errorf("older page = %v, older %d, want %v and nothing older", got, page.Older, want)
 	}
 }

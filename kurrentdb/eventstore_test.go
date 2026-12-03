@@ -5,6 +5,8 @@ package kurrentdb_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -143,6 +145,59 @@ func TestReadAll_ReachesTheEndOfAll(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("paging through $all did not reach AtEnd within 15s")
+	}
+}
+
+// TestReadAllBackwards_PagesNewestFirst is a regression test for GitHub
+// issue #300: the dashboard's events view read $all from head minus a page
+// size, which in KurrentDB is a byte offset in the middle of a record, and
+// the server answered InvalidPosition. ReadAllBackwards reads from real
+// positions only.
+func TestReadAllBackwards_PagesNewestFirst(t *testing.T) {
+	store := kdb.NewEventStore(testDB)
+	ctx := context.Background()
+	prefix := "check-backwards-" + uuid.NewString()[:8] + "-"
+
+	var want []uint64
+	for i := range 7 {
+		if _, err := store.Save(ctx, []eventsourcing.Envelope{{
+			EventID:    uuid.New(),
+			StreamID:   fmt.Sprintf("%s%d", prefix, i),
+			Event:      &CheckEvent{N: i},
+			Metadata:   map[string]any{},
+			OccurredAt: time.Now(),
+		}}, eventsourcing.Any{}); err != nil {
+			t.Fatalf("save %d: %v", i, err)
+		}
+	}
+	fwd, err := store.ReadAll(ctx, 0, eventsourcing.ReadOptions{StreamPrefixes: []string{prefix}})
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	for _, e := range slices.Backward(fwd.Events) {
+		want = append(want, e.GlobalPosition)
+	}
+
+	var got []uint64
+	before := uint64(0)
+	for range 20 {
+		res, err := store.ReadAllBackwards(ctx, before, eventsourcing.ReadOptions{Limit: 3, StreamPrefixes: []string{prefix}})
+		if err != nil {
+			t.Fatalf("ReadAllBackwards(%d): %v", before, err)
+		}
+		for _, e := range res.Events {
+			if before > 0 && e.GlobalPosition >= before {
+				t.Errorf("ReadAllBackwards(%d) returned position %d, want below %d", before, e.GlobalPosition, before)
+			}
+			got = append(got, e.GlobalPosition)
+		}
+		if res.AtEnd {
+			break
+		}
+		before = res.Next
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("paging backwards visited %v, want %v", got, want)
 	}
 }
 
@@ -430,4 +485,9 @@ func TestAcceptance(t *testing.T) {
 func TestGlobalReaderAcceptance(t *testing.T) {
 	store := kdb.NewEventStore(testDB)
 	eventsourcingtest.GlobalReaderAcceptanceTest(t, store, store)
+}
+
+func TestBackwardReaderAcceptance(t *testing.T) {
+	store := kdb.NewEventStore(testDB)
+	eventsourcingtest.BackwardReaderAcceptanceTest(t, store, store)
 }

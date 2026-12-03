@@ -108,3 +108,33 @@ type GlobalReader interface {
 	// one beyond what ReadAll would return.
 	Head(ctx context.Context) (uint64, error)
 }
+
+// BackwardReader is implemented by a [GlobalReader] that can also read its
+// global log newest first. Tools that browse the log from its head, such as
+// the dashboard's events view, use it when a store has it.
+//
+// A store needs it when its positions are not dense. A reader that only reads
+// forwards has to guess where a page of the newest events starts, as a
+// position some distance below the head. That works when positions number
+// the events, but not when they are byte offsets, as in KurrentDB, where
+// such a guess falls in the middle of a record.
+type BackwardReader interface {
+	// ReadAllBackwards returns the next page of the global log before
+	// position before, newest first: Events are in descending GlobalPosition
+	// order. A before of 0 reads from the head of the log. Like
+	// [GlobalReader.ReadAll], it never returns the event at before itself,
+	// and honors opts.
+	//
+	// Next is the GlobalPosition of the oldest event the read scanned,
+	// whether it matched the filter or not, and never above the oldest event
+	// in Events; pass it as before to read the page after this one. When
+	// nothing was scanned, Next equals before.
+	//
+	// AtEnd reports that the read reached the start of the log: there is
+	// nothing older to read. If AtEnd is false, Next is greater than 0 and,
+	// when before is not 0, less than before.
+	//
+	// Every implementation is checked against this contract by
+	// eventsourcingtest.BackwardReaderAcceptanceTest.
+	ReadAllBackwards(ctx context.Context, before uint64, opts ReadOptions) (ReadResult, error)
+}
