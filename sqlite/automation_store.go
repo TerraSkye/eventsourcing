@@ -355,7 +355,8 @@ func (s *AutomationStore) LoadSegments(ctx context.Context, name string) ([]auto
 	return out, nil
 }
 
-// runTx runs fn in a transaction; op names the call in errors.
+// runTx runs fn in a transaction; op names the call in errors. fn's first
+// statement must be a write; see [ProjectionStore.runTx].
 func (s *AutomationStore) runTx(ctx context.Context, op string, fn func(tx *sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

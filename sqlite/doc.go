@@ -30,4 +30,15 @@
 // store's transaction and must write through [Tx]. A handler that uses the
 // *sql.DB directly waits for a connection that its own batch holds, and
 // never returns.
+//
+// # Other drivers
+//
+// The stores take any *sql.DB that speaks SQLite, such as a remote libSQL
+// server (Bunny Database) through its driver. Apply [Schema] as above.
+// Neither one connection nor [Open]'s transactions that begin with the
+// write lock are needed: every transaction of the stores writes first, so
+// it waits for the lock as long as the database lets a writer wait (a
+// file's busy timeout, a server's own queue). A projection handler still
+// writes through [Tx]; on another connection it would wait for the lock
+// its own batch holds.
 package sqlite
