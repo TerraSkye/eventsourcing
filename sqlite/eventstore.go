@@ -110,12 +110,21 @@ func (s *EventStore) Save(ctx context.Context, events []eventsourcing.Envelope, 
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	var currentVersion uint64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT coalesce(max(stream_position), 0) FROM events WHERE stream_id = ?", streamID,
-	).Scan(&currentVersion); err != nil {
-		return eventsourcing.AppendResult{StreamID: streamID}, fmt.Errorf("save events to stream %q: get stream version: %w", streamID, err)
+	// The first event goes in before the revision check, so that the
+	// transaction writes first (see [ProjectionStore.runTx]); a failed
+	// check rolls it back.
+	var lastID, firstPosition int64
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO events (event_id, stream_id, stream_position, event_type, payload, metadata, occurred_at, correlation_id, causation_id)
+		SELECT ?1, ?2, coalesce(max(stream_position), 0) + 1, ?3, ?4, ?5, ?6, ?7, ?8
+		FROM events WHERE stream_id = ?2
+		RETURNING id, stream_position`,
+		rows[0].eventID, streamID, rows[0].eventType, rows[0].payload, rows[0].metadata, rows[0].occurredAt, rows[0].correlationID, rows[0].causationID,
+	).Scan(&lastID, &firstPosition); err != nil {
+		return eventsourcing.AppendResult{StreamID: streamID},
+			fmt.Errorf("save events to stream %q: insert event 0: %w", streamID, err)
 	}
+	currentVersion := uint64(firstPosition - 1)
 
 	switch rev := revision.(type) {
 	case eventsourcing.Any:
@@ -144,9 +153,9 @@ func (s *EventStore) Save(ctx context.Context, events []eventsourcing.Envelope, 
 			fmt.Errorf("unsupported revision type for stream %s: %w", streamID, eventsourcing.ErrInvalidRevision)
 	}
 
-	var lastID int64
-	for i, r := range rows {
-		pos := int64(currentVersion) + int64(i) + 1
+	for i := 1; i < len(rows); i++ {
+		r := rows[i]
+		pos := firstPosition + int64(i)
 		err := tx.QueryRowContext(ctx, `
 			INSERT INTO events (event_id, stream_id, stream_position, event_type, payload, metadata, occurred_at, correlation_id, causation_id)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)

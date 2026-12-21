@@ -7,6 +7,18 @@ release may break the API; every break is listed under **Breaking**.
 
 ## [Unreleased]
 
+### Fixed
+
+- `sqlite`: `EventStore.Save` and the `ProjectionStore` transactions
+  (`Declare`, `Commit`, `Reset`, `FailRebuild`, `FinishReplay`,
+  `RequestReplay`) now write before they read. They used to read first,
+  which is safe only where a transaction begins with the write lock, as
+  with `Open`. With another driver, such as one for a remote libSQL
+  server, SQLite answered "database is locked" whenever another connection
+  wrote at the same moment: the command failed, or the projection segment
+  stalled. Nothing changes for a database from `Open`. The package
+  documentation now describes using another driver.
+
 ## [0.6.0] - 2026-11-20
 
 ### Breaking

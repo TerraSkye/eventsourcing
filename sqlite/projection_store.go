@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/terraskye/eventsourcing/projection"
@@ -62,26 +63,35 @@ func NewProjectionStore(db *sql.DB) *ProjectionStore {
 // name on first use, and verifies the count has not changed since.
 func (s *ProjectionStore) Declare(ctx context.Context, name string, segments int, replayUntil uint64) error {
 	return s.runTx(ctx, "declare", name, func(ctx context.Context, tx *sql.Tx) error {
+		// Writes first; see runTx.
+		var created int64
+		if segments > 0 {
+			rows := strings.Repeat(`, (?, ?, ?, `+nowMS+`)`, segments)[2:]
+			args := make([]any, 0, 3*segments)
+			for i := range segments {
+				args = append(args, name, i, int64(replayUntil))
+			}
+			res, err := tx.ExecContext(ctx, `
+				INSERT INTO projection_segments (name, segment, replay_until, heartbeat)
+				VALUES `+rows+`
+				ON CONFLICT (name, segment) DO NOTHING`, args...)
+			if err != nil {
+				return fmt.Errorf("sqlite: declare %q: %w", name, err)
+			}
+			if created, err = res.RowsAffected(); err != nil {
+				return fmt.Errorf("sqlite: declare %q: %w", name, err)
+			}
+		}
 		var count int
 		if err := tx.QueryRowContext(ctx,
 			`SELECT count(*) FROM projection_segments WHERE name = ?`, name,
 		).Scan(&count); err != nil {
 			return fmt.Errorf("sqlite: declare %q: count segments: %w", name, err)
 		}
-		if count != 0 {
-			if count != segments {
-				return projection.ErrSegmentsChanged
-			}
-			return nil
-		}
-		for i := range segments {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO projection_segments (name, segment, replay_until, heartbeat)
-				VALUES (?, ?, ?, `+nowMS+`)`,
-				name, i, int64(replayUntil),
-			); err != nil {
-				return fmt.Errorf("sqlite: declare %q segment %d: %w", name, i, err)
-			}
+		// Every segment existed already, or none did; returning an error
+		// rolls back the inserts.
+		if count != segments || (created != 0 && created != int64(segments)) {
+			return projection.ErrSegmentsChanged
 		}
 		return nil
 	})
@@ -126,7 +136,7 @@ func (s *ProjectionStore) Claim(ctx context.Context, l projection.Lease, ttl tim
 // current claim, and otherwise the transaction rolls back.
 func (s *ProjectionStore) Commit(ctx context.Context, l projection.Lease, cp projection.Checkpoint, status projection.Status, fn func(ctx context.Context) error) error {
 	return s.runTx(ctx, "commit", l.Name, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := ownedPosition(ctx, tx, l); err != nil {
+		if err := holdClaim(ctx, tx, l); err != nil {
 			return err
 		}
 		if err := fn(ctx); err != nil {
@@ -154,7 +164,7 @@ func (s *ProjectionStore) Commit(ctx context.Context, l projection.Lease, cp pro
 // position and owner are the row's values before the update.
 func (s *ProjectionStore) Reset(ctx context.Context, l projection.Lease, newVersion int, wipe func(ctx context.Context) error) error {
 	return s.runTx(ctx, "reset", l.Name, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := ownedPosition(ctx, tx, l); err != nil {
+		if err := holdClaim(ctx, tx, l); err != nil {
 			return err
 		}
 		if err := wipe(ctx); err != nil {
@@ -195,22 +205,19 @@ func (s *ProjectionStore) Reset(ctx context.Context, l projection.Lease, newVers
 	})
 }
 
-// ownedPosition returns the position of l's segment, or
-// [projection.ErrClaimLost] when l is not the segment's current claim.
-func ownedPosition(ctx context.Context, tx *sql.Tx, l projection.Lease) (uint64, error) {
-	var position int64
-	err := tx.QueryRowContext(ctx, `
-		SELECT position FROM projection_segments
+// holdClaim returns [projection.ErrClaimLost] unless l is the current
+// claim of its segment. It is an UPDATE that changes nothing, not a
+// SELECT, so that it writes first; see runTx.
+func holdClaim(ctx context.Context, tx *sql.Tx, l projection.Lease) error {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE projection_segments SET epoch = epoch
 		WHERE name = ? AND segment = ? AND owner = ? AND epoch = ?`,
 		l.Name, l.Segment, l.Owner, int64(l.Epoch),
-	).Scan(&position)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, projection.ErrClaimLost
-	}
+	)
 	if err != nil {
-		return 0, fmt.Errorf("sqlite: read %q segment %d: %w", l.Name, l.Segment, err)
+		return fmt.Errorf("sqlite: check claim of %q segment %d: %w", l.Name, l.Segment, err)
 	}
-	return uint64(position), nil
+	return claimHeld(res)
 }
 
 // Release implements [projection.Store].
@@ -426,7 +433,7 @@ func (s *ProjectionStore) Rebuilds(ctx context.Context, name string) (requested,
 // transaction.
 func (s *ProjectionStore) FailRebuild(ctx context.Context, l projection.Lease, requested uint64, errMsg string) error {
 	return s.runTx(ctx, "fail rebuild", l.Name, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := ownedPosition(ctx, tx, l); err != nil {
+		if err := holdClaim(ctx, tx, l); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -529,6 +536,11 @@ func (s *ProjectionStore) DeleteDeadLetter(ctx context.Context, l projection.Lea
 // rolling it back otherwise. fn's own errors are returned unchanged, so
 // [projection.ErrClaimLost] and handler errors reach the runner as they
 // are; op names the call in errors from beginning or committing.
+//
+// fn's first statement must be a write. Outside [Open], a transaction takes
+// the write lock at its first write, and SQLite only lets it wait for the
+// lock if it has not read yet; after a read it gets SQLITE_BUSY at once,
+// whatever the busy timeout (https://sqlite.org/lang_transaction.html).
 func (s *ProjectionStore) runTx(ctx context.Context, op, name string, fn func(ctx context.Context, tx *sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -564,27 +576,27 @@ func claimHeld(res sql.Result) error {
 func (s *ProjectionStore) RequestReplay(ctx context.Context, name, streamID string) (uint64, error) {
 	var n int64
 	err := s.runTx(ctx, "request replay", name, func(ctx context.Context, tx *sql.Tx) error {
-		var declared bool
-		if err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS (SELECT 1 FROM projection_segments WHERE name = ?)`, name,
-		).Scan(&declared); err != nil {
-			return fmt.Errorf("sqlite: request replay of %q stream %q: %w", name, streamID, err)
-		}
-		if !declared {
-			return projection.ErrUnknownProjection
-		}
-		var held bool
-		if err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS (SELECT 1 FROM projection_dead_letters WHERE projection = ? AND stream_id = ?)`, name, streamID,
-		).Scan(&held); err != nil {
-			return fmt.Errorf("sqlite: request replay of %q stream %q: %w", name, streamID, err)
-		}
-		if !held {
+		// Writes first; see runTx.
+		err := tx.QueryRowContext(ctx, `
+			INSERT INTO projection_replays (name, stream_id)
+			SELECT ?1, ?2
+			WHERE EXISTS (SELECT 1 FROM projection_segments WHERE name = ?1)
+			  AND EXISTS (SELECT 1 FROM projection_dead_letters WHERE projection = ?1 AND stream_id = ?2)
+			RETURNING id`, name, streamID,
+		).Scan(&n)
+		if errors.Is(err, sql.ErrNoRows) {
+			var declared bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM projection_segments WHERE name = ?)`, name,
+			).Scan(&declared); err != nil {
+				return fmt.Errorf("sqlite: request replay of %q stream %q: %w", name, streamID, err)
+			}
+			if !declared {
+				return projection.ErrUnknownProjection
+			}
 			return nil
 		}
-		if err := tx.QueryRowContext(ctx,
-			`INSERT INTO projection_replays (name, stream_id) VALUES (?, ?) RETURNING id`, name, streamID,
-		).Scan(&n); err != nil {
+		if err != nil {
 			return fmt.Errorf("sqlite: request replay of %q stream %q: %w", name, streamID, err)
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -637,7 +649,7 @@ func (s *ProjectionStore) PendingReplays(ctx context.Context, name string) ([]pr
 // same transaction.
 func (s *ProjectionStore) FinishReplay(ctx context.Context, l projection.Lease, number uint64, errMsg string) error {
 	return s.runTx(ctx, "finish replay", l.Name, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := ownedPosition(ctx, tx, l); err != nil {
+		if err := holdClaim(ctx, tx, l); err != nil {
 			return err
 		}
 		var streamID string

@@ -40,8 +40,9 @@ func Open(path string) (*sql.DB, error) {
 	}
 	if path != ":memory:" {
 		// Take the write lock when a transaction begins, not at its first
-		// write, so a read-check-write such as Save's revision check cannot
-		// be overtaken by another process in between.
+		// write, so a transaction that reads before it writes cannot be
+		// overtaken by another process in between. The stores do not
+		// depend on this: they write first.
 		q.Set("_txlock", "immediate")
 	}
 	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())

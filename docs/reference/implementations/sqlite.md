@@ -26,6 +26,10 @@ if _, err := db.ExecContext(ctx, sqlite.Schema); err != nil {
 
 `Open` limits the database to **one connection**. Writers never meet `SQLITE_BUSY`, and an in-memory database stays one database. For a file it also turns on WAL journaling, begins every transaction with the write lock, and waits up to five seconds for a lock another process holds. `sqlite.Schema` (also shipped as `sqlite/schema.sql`) is idempotent and creates every table below, as this release uses them. It adds no column to a table an earlier release created: when upgrading, run the `ALTER TABLE` statements the changelog lists for each release in between.
 
+## Other drivers
+
+The stores take any `*sql.DB` that speaks SQLite, such as a remote libSQL server (Bunny Database) through its driver. Apply `sqlite.Schema` in the same way. Neither one connection nor `Open`'s transactions that begin with the write lock are needed: every transaction of the stores writes first, so it waits for the lock as long as the database lets a writer wait (a file's busy timeout, a server's own queue). A projection handler still writes through `sqlite.Tx(ctx)`; on another connection it would wait for the lock its own batch holds.
+
 ## Constructors
 
 ```go
