@@ -58,7 +58,7 @@ This retry-and-converge behavior applies to `Any{}` and, once the stream is conf
 
 ## CommandBus sharding
 
-The `CommandBus` provides an alternative approach: commands for the same aggregate are always routed to the same worker shard (via FNV hash of `AggregateID()`). Within a shard, commands are processed sequentially. Two commands on one bus never conflict with each other, at the cost of reduced throughput per shard.
+The `CommandBus` provides an alternative approach: commands with the same shard key are always routed to the same worker shard (via FNV hash). The key is `AggregateID()`, unless `WithShardKey` sets another. Within a shard, commands are processed sequentially. Two commands on one bus never conflict with each other as long as commands for the same stream have the same key, at the cost of reduced throughput per shard.
 
 A bus does not see writes from outside it: another instance of your service, or code that calls the handler directly. Those writes can still cause a conflict, so you may still want `WithRetryStrategy`.
 

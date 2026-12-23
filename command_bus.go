@@ -30,11 +30,50 @@ type commandResult struct {
 	Err    error
 }
 
+// ShardKey returns the key a [CommandBus] routes cmd on. Commands with the
+// same key go to the same shard and run one at a time; commands with
+// different keys may run at the same time. It returns the key itself, which
+// the bus hashes to a shard, not a shard number as automation.ShardKey does.
+type ShardKey func(ctx context.Context, cmd Command) string
+
+// AggregateShardKey is the [ShardKey] a [CommandBus] uses unless
+// [WithShardKey] sets another: the command's [Command.AggregateID].
+func AggregateShardKey(_ context.Context, cmd Command) string {
+	return cmd.AggregateID()
+}
+
+// CommandBusOption configures a [CommandBus] built by [NewCommandBus].
+type CommandBusOption func(*CommandBus)
+
+// WithShardKey sets the [ShardKey] a [CommandBus] routes commands on, in
+// place of [AggregateShardKey]. Use it when the AggregateID alone does not
+// name the stream a command writes to, for instance when a [StreamNamer]
+// adds a tenant from ctx: two tenants' commands with the same AggregateID
+// would otherwise share a shard and wait for each other.
+//
+// Give every command that writes to the same stream the same key, or the
+// bus no longer runs them one at a time and they can conflict on save.
+// A nil key leaves the default in place.
+//
+// Usage:
+//
+//	bus := NewCommandBus(100, 4, WithShardKey(func(ctx context.Context, cmd Command) string {
+//		return tenantFrom(ctx) + "/" + cmd.AggregateID()
+//	}))
+func WithShardKey(key ShardKey) CommandBusOption {
+	return func(b *CommandBus) {
+		if key != nil {
+			b.shardKey = key
+		}
+	}
+}
+
 // CommandBus is an in-memory, type-safe command dispatcher. It keeps a
 // registry of command type names to handlers, sharded queues of incoming
 // commands, and the synchronization needed for concurrent [Dispatch] and
-// [Register] calls. Commands for a given aggregate are always routed to the
-// same shard and processed one at a time, [Stop] waits for in-flight
+// [Register] calls. Commands with the same shard key (by default the
+// aggregate, see [WithShardKey]) are always routed to the same shard and
+// processed one at a time, [Stop] waits for in-flight
 // dispatches to finish, and a handler panic is recovered rather than
 // crashing the bus.
 //
@@ -52,17 +91,19 @@ type CommandBus struct {
 	enqueueWG   sync.WaitGroup
 	mu          sync.RWMutex
 	shardCount  int
+	shardKey    ShardKey
 	middlewares []CommandHandlerMiddleware
 }
 
 // NewCommandBus returns a [CommandBus] with shardCount shards, each with a
 // worker goroutine already running and a queue buffering up to bufferSize
-// commands. shardCount is clamped to at least 1.
+// commands. shardCount is clamped to at least 1. Commands are routed on
+// their AggregateID unless [WithShardKey] sets another key.
 //
 // Example:
 //
 //	bus := NewCommandBus(100, 4)
-func NewCommandBus(bufferSize int, shardCount int) *CommandBus {
+func NewCommandBus(bufferSize int, shardCount int, opts ...CommandBusOption) *CommandBus {
 
 	if shardCount <= 0 {
 		shardCount = 1
@@ -75,6 +116,10 @@ func NewCommandBus(bufferSize int, shardCount int) *CommandBus {
 		stopCh:      make(chan struct{}),
 		drainCh:     make(chan struct{}),
 		shardCount:  shardCount,
+		shardKey:    AggregateShardKey,
+	}
+	for _, opt := range opts {
+		opt(bus)
 	}
 
 	for i := 0; i < shardCount; i++ {
@@ -86,9 +131,11 @@ func NewCommandBus(bufferSize int, shardCount int) *CommandBus {
 }
 
 // Dispatch enqueues cmd for the handler registered for its type and blocks
-// until that handler returns. Commands for the same aggregate are routed to the
-// same shard, and each shard is drained by a single worker, so they are never
-// handled concurrently. Dispatch itself is safe to call concurrently.
+// until that handler returns. Commands with the same shard key (see
+// [WithShardKey]) are routed to the same shard, and each shard is drained by a
+// single worker, so they are never handled concurrently. Dispatch itself is
+// safe to call concurrently, so a [ShardKey] must be too. It runs on the
+// caller's goroutine, and a panic in it reaches the caller.
 //
 // The returned [AppendResult] carries the outcome of the append. The error is
 // non-nil if ctx is cancelled before the command is enqueued or before the
@@ -97,6 +144,11 @@ func NewCommandBus(bufferSize int, shardCount int) *CommandBus {
 // bus is stopped the error wraps [ErrCommandBusClosed], including for a call
 // already parked waiting to enqueue.
 func (b *CommandBus) Dispatch(ctx context.Context, cmd Command) (AppendResult, error) {
+	// The shard key is application code and may panic. Call it before
+	// registering as in-flight: a panic between enqueueWG's Add and Done would
+	// leave Stop waiting forever.
+	shard := b.selectShard(b.shardKey(ctx, cmd))
+
 	// Registering as in-flight must be atomic with the stopCh check: sync.WaitGroup
 	// forbids an Add that races a Wait, and Stop calls Wait as soon as it has closed
 	// stopCh. Stop takes the write lock to close, so it waits out every reader here
@@ -126,8 +178,6 @@ func (b *CommandBus) Dispatch(ctx context.Context, cmd Command) (AppendResult, e
 	defer b.wg.Done()
 
 	responseCh := make(chan commandResult, 1)
-
-	shard := b.selectShard(cmd.AggregateID())
 
 	// Enqueue the command with the response channel
 	select {
@@ -238,13 +288,13 @@ func (b *CommandBus) handlerFor(cmdName string) (CommandHandler[Command], bool) 
 	return h, ok
 }
 
-// selectShard returns the index of the queue that serializes commands for
-// aggregateID. The modulus is taken in uint64 so the result is never
+// selectShard returns the index of the queue that serializes commands with
+// the shard key key. The modulus is taken in uint64 so the result is never
 // negative: converting the 32-bit hash to int first sign-flips it on
 // platforms where int is 32 bits wide.
-func (b *CommandBus) selectShard(aggregateID string) int {
+func (b *CommandBus) selectShard(key string) int {
 	hash := fnv.New32a()
-	hash.Write([]byte(aggregateID))
+	hash.Write([]byte(key))
 	return int(uint64(hash.Sum32()) % uint64(b.shardCount))
 }
 

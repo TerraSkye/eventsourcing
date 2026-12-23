@@ -670,3 +670,103 @@ func TestCommandBus_SelectShardInRangeForHighHashes(t *testing.T) {
 		}
 	}
 }
+
+type shardTenantKey struct{}
+
+// tenantShardKey routes on a tenant from ctx plus the AggregateID, the way
+// an application whose StreamNamer adds the tenant would.
+func tenantShardKey(ctx context.Context, cmd Command) string {
+	tenant, _ := ctx.Value(shardTenantKey{}).(string)
+	return tenant + "/" + cmd.AggregateID()
+}
+
+// TestCommandBus_WithShardKey covers two tenants sending a command for the
+// same AggregateID while the first is still running. With a shard key that
+// includes the tenant, the second runs at once; with the default key both
+// share a shard, so the second waits behind the first.
+func TestCommandBus_WithShardKey(t *testing.T) {
+	ctxA := context.WithValue(context.Background(), shardTenantKey{}, "a")
+	cmd := testCmd{ID: "settings"}
+
+	run := func(t *testing.T, opts ...CommandBusOption) (secondErr error) {
+		t.Helper()
+		bus := NewCommandBus(10, 16, opts...)
+		defer bus.Stop()
+
+		started, release := make(chan struct{}), make(chan struct{})
+		Register(bus, func(ctx context.Context, _ testCmd) (AppendResult, error) {
+			if ctx.Value(shardTenantKey{}) == "a" {
+				close(started)
+				<-release
+			}
+			return AppendResult{}, nil
+		})
+
+		// A second tenant whose key lands on another shard than tenant a's.
+		var ctxB context.Context
+		for i := 0; ctxB == nil; i++ {
+			c := context.WithValue(context.Background(), shardTenantKey{}, "b"+strconv.Itoa(i))
+			if bus.selectShard(tenantShardKey(c, cmd)) != bus.selectShard(tenantShardKey(ctxA, cmd)) {
+				ctxB = c
+			}
+		}
+
+		firstDone := make(chan error, 1)
+		go func() { _, err := bus.Dispatch(ctxA, cmd); firstDone <- err }()
+		<-started
+
+		ctx, cancel := context.WithTimeout(ctxB, 200*time.Millisecond)
+		defer cancel()
+		_, secondErr = bus.Dispatch(ctx, cmd)
+
+		close(release)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first Dispatch() error = %v", err)
+		}
+		return secondErr
+	}
+
+	t.Run("a shard key with the tenant runs the second tenant at once", func(t *testing.T) {
+		if err := run(t, WithShardKey(tenantShardKey)); err != nil {
+			t.Errorf("second Dispatch() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("the default key makes the second tenant wait", func(t *testing.T) {
+		if err := run(t); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("second Dispatch() error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("a nil key keeps the default", func(t *testing.T) {
+		if err := run(t, WithShardKey(nil)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("second Dispatch() error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+// TestCommandBus_ShardKeyPanic covers a shard key that panics, for instance
+// because ctx carries no tenant. The panic reaches the caller of Dispatch,
+// and a caller that recovers it can still stop the bus.
+func TestCommandBus_ShardKeyPanic(t *testing.T) {
+	bus := NewCommandBus(10, 4, WithShardKey(func(context.Context, Command) string {
+		panic("no tenant in context")
+	}))
+
+	func() {
+		defer func() {
+			if r := recover(); r != "no tenant in context" {
+				t.Errorf("recover() = %v, want the shard key's panic", r)
+			}
+		}()
+		_, _ = bus.Dispatch(context.Background(), testCmd{ID: "settings"})
+	}()
+
+	stopped := make(chan struct{})
+	go func() { bus.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() did not return after a shard key panicked")
+	}
+}
