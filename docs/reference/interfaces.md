@@ -40,7 +40,7 @@ type Command interface {
 
 A `Command` represents intent to change state. It targets a specific aggregate identified by `AggregateID()`.
 
-- `AggregateID()` — returns the ID of the aggregate this command targets. Used to load that aggregate's state and to pick the `CommandBus` shard.
+- `AggregateID()` — returns the ID of the aggregate this command targets. Used to load that aggregate's state and, unless `WithShardKey` sets another key, to pick the `CommandBus` shard.
 - `CommandType()` — returns a stable string name used as the `CommandBus` registration and routing key. Must be unique across all registered commands, and must not vary between instances: `Register` reads it off the zero value.
 
 Commands are named in the present tense (`CreateTask`, not `TaskCreated`). They can be rejected by business rules in `decide`.

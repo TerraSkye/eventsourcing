@@ -1,6 +1,6 @@
 # CommandBus
 
-An in-memory, sharded command dispatcher that serialises commands to an aggregate (same `AggregateID` always goes to the same shard) and executes them asynchronously via worker goroutines.
+An in-memory, sharded command dispatcher that serialises commands to an aggregate (same shard key, by default the `AggregateID`, always goes to the same shard) and executes them asynchronously via worker goroutines.
 
 ## When to use
 
@@ -16,13 +16,14 @@ For simpler cases, call `CommandHandler[C]` directly without a bus.
 ## NewCommandBus
 
 ```go
-func NewCommandBus(bufferSize int, shardCount int) *CommandBus
+func NewCommandBus(bufferSize int, shardCount int, opts ...CommandBusOption) *CommandBus
 ```
 
 | Parameter | Description |
 |---|---|
 | `bufferSize` | Size of the internal buffered channel per shard. |
-| `shardCount` | Number of shards (workers). Values `<= 0` are coerced to `1`. Commands for the same `AggregateID` always go to the same shard (FNV hash). |
+| `shardCount` | Number of shards (workers). Values `<= 0` are coerced to `1`. Commands with the same shard key always go to the same shard (FNV hash). |
+| `opts` | `WithShardKey` sets the key commands are routed on; the default is the `AggregateID`. |
 
 Each shard runs one command at a time, so a slow handler holds up every command queued on its shard, for any aggregate. This includes a handler waiting between retries: keep `WithRetryStrategy` short on handlers you register here. See [Retry behind a CommandBus](../explanation/concurrency.md#retry-behind-a-commandbus).
 
@@ -97,6 +98,28 @@ type Dispatcher interface {
 
 ## Sharding behaviour
 
-Commands are routed to a shard using FNV-1a hash of `AggregateID()` modulo `shardCount`. All commands for the same aggregate are processed sequentially within their shard, eliminating optimistic locking conflicts for most workloads.
+Commands are routed to a shard using FNV-1a hash of their shard key modulo `shardCount`. The shard key is `AggregateID()` unless `WithShardKey` sets another. All commands with the same key are processed sequentially within their shard, eliminating optimistic locking conflicts for most workloads.
+
+### WithShardKey
+
+```go
+type ShardKey func(ctx context.Context, cmd Command) string
+
+func WithShardKey(key ShardKey) CommandBusOption
+```
+
+Use it when the `AggregateID` alone does not name the stream a command writes to. A `StreamNamer` that adds a tenant from the context is the usual case: every tenant's commands for the same `AggregateID` then write to their own stream, but by default they share a shard and wait for each other. A key with the tenant gives each tenant its own place in the queue:
+
+```go
+bus := eventsourcing.NewCommandBus(100, 4, eventsourcing.WithShardKey(
+	func(ctx context.Context, cmd eventsourcing.Command) string {
+		return tenantFrom(ctx) + "/" + cmd.AggregateID()
+	},
+))
+```
+
+Give every command that writes to the same stream the same key. Commands for one stream with different keys can run at the same time and conflict on save. A nil key keeps the default, `AggregateID()`.
+
+The function returns the key, not a shard number: the bus does the hashing. It is not related to `automation.ShardKey`, which returns the bucket. `Dispatch` calls it on the caller's goroutine, so it must be safe for concurrent use, and a panic in it reaches the caller.
 
 Set `shardCount` to a value that matches your expected concurrency. A good starting point is the number of CPU cores.
