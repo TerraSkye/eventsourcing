@@ -106,7 +106,6 @@ Commands are routed to a shard using FNV-1a hash of their shard key modulo `shar
 type ShardKey func(ctx context.Context, cmd Command) string
 
 func WithShardKey(key ShardKey) CommandBusOption
-func AggregateShardKey(ctx context.Context, cmd Command) string
 ```
 
 Use it when the `AggregateID` alone does not name the stream a command writes to. A `StreamNamer` that adds a tenant from the context is the usual case: every tenant's commands for the same `AggregateID` then write to their own stream, but by default they share a shard and wait for each other. A key with the tenant gives each tenant its own place in the queue:
@@ -119,7 +118,7 @@ bus := eventsourcing.NewCommandBus(100, 4, eventsourcing.WithShardKey(
 ))
 ```
 
-Give every command that writes to the same stream the same key. Commands for one stream with different keys can run at the same time and conflict on save. A nil key keeps `AggregateShardKey`, the default.
+Give every command that writes to the same stream the same key. Commands for one stream with different keys can run at the same time and conflict on save. A nil key keeps the default, `AggregateID()`.
 
 The function returns the key, not a shard number: the bus does the hashing. It is not related to `automation.ShardKey`, which returns the bucket. `Dispatch` calls it on the caller's goroutine, so it must be safe for concurrent use, and a panic in it reaches the caller.
 

@@ -36,9 +36,9 @@ type commandResult struct {
 // the bus hashes to a shard, not a shard number as automation.ShardKey does.
 type ShardKey func(ctx context.Context, cmd Command) string
 
-// AggregateShardKey is the [ShardKey] a [CommandBus] uses unless
+// aggregateShardKey is the [ShardKey] a [CommandBus] uses unless
 // [WithShardKey] sets another: the command's [Command.AggregateID].
-func AggregateShardKey(_ context.Context, cmd Command) string {
+func aggregateShardKey(_ context.Context, cmd Command) string {
 	return cmd.AggregateID()
 }
 
@@ -46,10 +46,10 @@ func AggregateShardKey(_ context.Context, cmd Command) string {
 type CommandBusOption func(*CommandBus)
 
 // WithShardKey sets the [ShardKey] a [CommandBus] routes commands on, in
-// place of [AggregateShardKey]. Use it when the AggregateID alone does not
-// name the stream a command writes to, for instance when a [StreamNamer]
-// adds a tenant from ctx: two tenants' commands with the same AggregateID
-// would otherwise share a shard and wait for each other.
+// place of the default, [Command.AggregateID]. Use it when the AggregateID
+// alone does not name the stream a command writes to, for instance when a
+// [StreamNamer] adds a tenant from ctx: two tenants' commands with the same
+// AggregateID would otherwise share a shard and wait for each other.
 //
 // Give every command that writes to the same stream the same key, or the
 // bus no longer runs them one at a time and they can conflict on save.
@@ -116,7 +116,7 @@ func NewCommandBus(bufferSize int, shardCount int, opts ...CommandBusOption) *Co
 		stopCh:      make(chan struct{}),
 		drainCh:     make(chan struct{}),
 		shardCount:  shardCount,
-		shardKey:    AggregateShardKey,
+		shardKey:    aggregateShardKey,
 	}
 	for _, opt := range opts {
 		opt(bus)

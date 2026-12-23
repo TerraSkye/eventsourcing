@@ -13,8 +13,8 @@ release may break the API; every break is listed under **Breaking**.
   sets the key a bus routes commands on, in place of `AggregateID()`. An
   application whose `StreamNamer` adds a tenant from the context can route
   on the tenant and the aggregate, so one tenant's commands no longer wait
-  behind another tenant's on the same shard. `AggregateShardKey` is the
-  default. Existing calls to `NewCommandBus` are unchanged.
+  behind another tenant's on the same shard. Existing calls to
+  `NewCommandBus` are unchanged.
 
 ### Fixed
 
