@@ -277,9 +277,10 @@ func TestCommandBus_Stop(t *testing.T) {
 func TestCommandBus_ShardDeterministic(t *testing.T) {
 	bus := NewCommandBus(10, 3)
 
-	s1 := bus.selectShard("abc")
-	s2 := bus.selectShard("abc")
-	s3 := bus.selectShard("xyz")
+	ctx := context.Background()
+	s1 := bus.selectShard(ctx, testCmd{ID: "abc"})
+	s2 := bus.selectShard(ctx, testCmd{ID: "abc"})
+	s3 := bus.selectShard(ctx, testCmd{ID: "xyz"})
 
 	if s1 != s2 {
 		t.Fatalf("shard hashing not deterministic")
@@ -665,7 +666,7 @@ func TestCommandBus_SelectShardInRangeForHighHashes(t *testing.T) {
 		}
 		checked++
 
-		if shard := bus.selectShard(id); shard < 0 || shard >= bus.shardCount {
+		if shard := bus.selectShard(context.Background(), testCmd{ID: id}); shard < 0 || shard >= bus.shardCount {
 			t.Fatalf("selectShard(%q) = %d, want a shard in [0, %d)", id, shard, bus.shardCount)
 		}
 	}
@@ -688,6 +689,18 @@ func TestCommandBus_WithShardKey(t *testing.T) {
 	ctxA := context.WithValue(context.Background(), shardTenantKey{}, "a")
 	cmd := testCmd{ID: "settings"}
 
+	// A second tenant whose key lands on another shard than tenant a's. The
+	// bus that picks it routes on the tenant, whatever key a subtest uses.
+	picker := NewCommandBus(10, 16, WithShardKey(tenantShardKey))
+	defer picker.Stop()
+	var ctxB context.Context
+	for i := 0; ctxB == nil; i++ {
+		c := context.WithValue(context.Background(), shardTenantKey{}, "b"+strconv.Itoa(i))
+		if picker.selectShard(c, cmd) != picker.selectShard(ctxA, cmd) {
+			ctxB = c
+		}
+	}
+
 	run := func(t *testing.T, opts ...CommandBusOption) (secondErr error) {
 		t.Helper()
 		bus := NewCommandBus(10, 16, opts...)
@@ -701,15 +714,6 @@ func TestCommandBus_WithShardKey(t *testing.T) {
 			}
 			return AppendResult{}, nil
 		})
-
-		// A second tenant whose key lands on another shard than tenant a's.
-		var ctxB context.Context
-		for i := 0; ctxB == nil; i++ {
-			c := context.WithValue(context.Background(), shardTenantKey{}, "b"+strconv.Itoa(i))
-			if bus.selectShard(tenantShardKey(c, cmd)) != bus.selectShard(tenantShardKey(ctxA, cmd)) {
-				ctxB = c
-			}
-		}
 
 		firstDone := make(chan error, 1)
 		go func() { _, err := bus.Dispatch(ctxA, cmd); firstDone <- err }()

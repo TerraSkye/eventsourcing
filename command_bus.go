@@ -147,7 +147,7 @@ func (b *CommandBus) Dispatch(ctx context.Context, cmd Command) (AppendResult, e
 	// The shard key is application code and may panic. Call it before
 	// registering as in-flight: a panic between enqueueWG's Add and Done would
 	// leave Stop waiting forever.
-	shard := b.selectShard(b.shardKey(ctx, cmd))
+	shard := b.selectShard(ctx, cmd)
 
 	// Registering as in-flight must be atomic with the stopCh check: sync.WaitGroup
 	// forbids an Add that races a Wait, and Stop calls Wait as soon as it has closed
@@ -288,13 +288,13 @@ func (b *CommandBus) handlerFor(cmdName string) (CommandHandler[Command], bool) 
 	return h, ok
 }
 
-// selectShard returns the index of the queue that serializes commands with
-// the shard key key. The modulus is taken in uint64 so the result is never
-// negative: converting the 32-bit hash to int first sign-flips it on
-// platforms where int is 32 bits wide.
-func (b *CommandBus) selectShard(key string) int {
+// selectShard returns the index of the queue cmd goes to: the hash of its
+// [ShardKey] modulo the shard count. The modulus is taken in uint64 so the
+// result is never negative: converting the 32-bit hash to int first
+// sign-flips it on platforms where int is 32 bits wide.
+func (b *CommandBus) selectShard(ctx context.Context, cmd Command) int {
 	hash := fnv.New32a()
-	hash.Write([]byte(key))
+	hash.Write([]byte(b.shardKey(ctx, cmd)))
 	return int(uint64(hash.Sum32()) % uint64(b.shardCount))
 }
 
