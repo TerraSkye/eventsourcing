@@ -138,8 +138,47 @@ func TestRunner_SegmentedVersionBumpKeepsEveryRow(t *testing.T) {
 	if rows != streams {
 		t.Errorf("read model holds %d rows after the rebuild, want all %d", rows, streams)
 	}
-	if resets != 1 {
-		t.Errorf("read model was wiped %d times, want once for the whole projection", resets)
+	if resets != 2 {
+		t.Errorf("read model was wiped %d times, want once per version for the whole projection", resets)
+	}
+}
+
+// TestRunner_FirstStartWipesTheReadModel covers a projection that starts
+// without a checkpoint on a read model that already holds rows, as after a
+// rename or when the checkpoints were lost: it is wiped once, before any
+// event is applied, and not again on a later start.
+func TestRunner_FirstStartWipesTheReadModel(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		version, segments int
+		wantRows          int
+		wantResets        int
+	}{
+		{name: "one segment", version: 1, segments: 1, wantRows: 40, wantResets: 1},
+		{name: "segments", version: 1, segments: 4, wantRows: 40, wantResets: 1},
+		{name: "without a version", version: 0, segments: 1, wantRows: 41, wantResets: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			es := &testStore{}
+			ps := memory.NewProjectionStore()
+			m := newRowsModel()
+			m.rows["left-over"] = 1
+			last := saveStreams(t, es, 40)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			for start := range 2 {
+				r := newRowsRunner(m, es, ps, fmt.Sprintf("start-%d", start), tt.version, tt.segments)
+				stop := runRunner(t, r)
+				if err := r.WaitUntil(ctx, last); err != nil {
+					t.Fatalf("WaitUntil on start %d: %v", start, err)
+				}
+				stop()
+				if rows, resets := m.snapshot(); rows != tt.wantRows || resets != tt.wantResets {
+					t.Errorf("start %d: read model holds %d rows after %d resets, want %d after %d", start, rows, resets, tt.wantRows, tt.wantResets)
+				}
+			}
+		})
 	}
 }
 

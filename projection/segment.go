@@ -154,30 +154,30 @@ func (r *Runner) work(ctx context.Context, seg int, cp Checkpoint) error {
 	}
 
 	// Rebuild if the configured Version is newer than the stored one, or
-	// EventTypes changed, and there is already something to wipe. A fresh
-	// segment (nothing processed yet) just picks both up on its first
-	// commit, and an empty stored fingerprint is not a change. A stored
-	// Version newer than the configured one never gets here: runSegment
-	// steps aside instead. NewRunner requires a Reset for any Version.
+	// EventTypes changed. A segment that never committed has Version 0 and
+	// may still have a read model to wipe: one written under another Name,
+	// or before the checkpoints were lost. Reset stores the new Version, so
+	// that happens once. An empty stored fingerprint is not a change. A
+	// stored Version newer than the configured one never gets here:
+	// runSegment steps aside instead. NewRunner requires a Reset for any
+	// Version.
 	//
 	// An EventTypes change alone only rebuilds an unsegmented projection.
 	// Two lists cannot be ordered, so during a rollout old and new
 	// instances of a segmented one would reset each other; bumping Version
 	// with the change gives the order.
-	if cp.Position > 0 {
-		upgraded := cp.Version < r.p.Version
-		typesChanged := cp.Fingerprint != "" && cp.Fingerprint != r.fingerprint
-		switch {
-		case upgraded, typesChanged && r.p.Reset != nil && r.segments == 1:
-			var err error
-			cp, err = r.rebuild(ctx, seg)
-			r.rebuildTried(ctx, 0, err) // its Reset serves requests made meanwhile
-			if err != nil {
-				return err
-			}
-		case typesChanged:
-			return fmt.Errorf("projection %q segment %d: %w", r.p.Name, seg, ErrEventTypesChanged)
+	upgraded := cp.Version < r.p.Version
+	typesChanged := cp.Fingerprint != "" && cp.Fingerprint != r.fingerprint
+	switch {
+	case upgraded, typesChanged && r.p.Reset != nil && r.segments == 1:
+		var err error
+		cp, err = r.rebuild(ctx, seg)
+		r.rebuildTried(ctx, 0, err) // its Reset serves requests made meanwhile
+		if err != nil {
+			return err
 		}
+	case typesChanged:
+		return fmt.Errorf("projection %q segment %d: %w", r.p.Name, seg, ErrEventTypesChanged)
 	}
 
 	var rebuildChecked time.Time
