@@ -24,6 +24,15 @@ release may break the API; every break is listed under **Breaking**.
 
 ### Fixed
 
+- `projection`: a projection with a `Version` that starts without a
+  checkpoint now runs `Reset` before its first event, as the documentation
+  said. It used to replay the log onto whatever its read model held, after
+  a change of `Name` or when the checkpoints were lost, which counts events
+  twice in a handler that cannot apply one twice. The first start of a new
+  projection therefore runs `Reset` once and logs a rebuild, and a `Reset`
+  that fails stalls it there instead of at the first rebuild. Do not give a
+  new `Name` the `Reset` of a read model another projection still writes. A
+  projection without a `Version` is unchanged.
 - `sqlite`: `EventStore.Save` and the `ProjectionStore` transactions
   (`Declare`, `Commit`, `Reset`, `FailRebuild`, `FinishReplay`,
   `RequestReplay`) now write before they read. They used to read first,

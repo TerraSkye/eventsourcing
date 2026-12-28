@@ -192,7 +192,6 @@ func newRunner(c *counter, store *testStore, segments int) *projection.Runner {
 		Handler:      eventsourcing.NewEventHandlerFunc(c.Handle),
 		EventTypes:   counterEvents,
 		Reset:        c.Reset,
-		Version:      1,
 		PollInterval: 10 * time.Millisecond,
 		ClaimTTL:     time.Second,
 	}
@@ -1056,7 +1055,6 @@ func TestRunner_RebuildResetFails(t *testing.T) {
 		Owner:        "a",
 		PollInterval: 10 * time.Millisecond,
 		ClaimTTL:     time.Second,
-		Version:      1,
 		Reset: func(ctx context.Context) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -1108,7 +1106,6 @@ func TestRunner_RebuildResetFailsElsewhere(t *testing.T) {
 		Owner:        "a",
 		PollInterval: 10 * time.Millisecond,
 		ClaimTTL:     time.Second,
-		Version:      1,
 		Reset:        func(context.Context) error { return errors.New("wipe failed") },
 	}
 	r := projection.NewRunner(p, es, ps)
@@ -1193,7 +1190,7 @@ func newInstance(c *counter, es *testStore, ps projection.Store, owner string, r
 		ClaimTTL:     time.Second,
 	}
 	if reset {
-		p.Reset, p.Version = c.Reset, 1
+		p.Reset = c.Reset
 	}
 	return projection.NewRunner(p, es, ps)
 }
@@ -1370,7 +1367,6 @@ func TestRunner_RebuildMidReplayKeepsReplayUntil(t *testing.T) {
 		Handler:      eventsourcing.NewEventHandlerFunc(c.Handle),
 		EventTypes:   counterEvents,
 		Reset:        c.Reset,
-		Version:      1,
 		BatchSize:    2,
 		PollInterval: 10 * time.Millisecond,
 		ClaimTTL:     time.Second,

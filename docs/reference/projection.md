@@ -162,6 +162,7 @@ Exactly-once covers only what a handler writes through the store's unit of work,
 ### Rebuilding
 
 - Bumping `Version` rebuilds every segment on the next start: `Store.Reset` runs `Reset` and moves every checkpoint back to zero in one unit of work, releasing every other segment's claim so instances still working one get `ErrClaimLost` and claim it again at the new checkpoint.
+- A projection with a `Version` that starts without a checkpoint runs `Reset` too, before its first event. A read model that still holds rows, written under another `Name` or before the checkpoints were lost, is emptied rather than replayed onto. Without a `Version`, the projection starts on the read model as it is.
 - `Runner.Rebuild`, `Store.RequestRebuild` and the [dashboard](./dashboard.md) rebuild on request, from any process with the store; requests made before a rebuild runs are all served by it. A request for a projection without a `Reset` stays pending, visible as `Status.RebuildRequested`, and is logged once.
 - A change to `EventTypes` is detected through a fingerprint stored with the checkpoint. An unsegmented projection with a `Reset` rebuilds; otherwise the segment stalls with `ErrEventTypesChanged`, since carrying on would never apply the history of an added type. Bump `Version` with the change, or run the projection under a new name.
 - During a rollout only instances on the highest `Version` get a share of the segments, so the first new instance runs the whole rebuild on its own.

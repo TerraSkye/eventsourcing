@@ -641,7 +641,6 @@ func TestRunner_RebuildRetiresLeaseTakenOverDuringReset(t *testing.T) {
 		Handler:      eventsourcing.NewEventHandlerFunc(c.Handle),
 		EventTypes:   counterEvents,
 		Reset:        c.Reset,
-		Version:      1,
 		PollInterval: 10 * time.Millisecond,
 		ClaimTTL:     time.Second,
 		Segments:     2,

@@ -155,6 +155,11 @@ type Definition struct {
 	// starts writing the read model differently; see Reset. A change to
 	// EventTypes is detected without a bump; see [ErrEventTypesChanged].
 	//
+	// A projection without a checkpoint has a stored version of 0, so its
+	// first start runs Reset as well. A read model that still holds rows,
+	// written under another Name or before the checkpoints were lost, is
+	// emptied rather than replayed onto.
+	//
 	// A rebuild empties the read model until the runner has caught up
 	// again. For a large log, build the new version under a new Name
 	// instead and switch queries over once it is live.
