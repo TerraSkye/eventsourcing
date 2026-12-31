@@ -15,8 +15,8 @@ and say what the workaround on that page does not cover.
 The root module `github.com/terraskye/eventsourcing` holds the core and the
 `memory` store, and depends only on `uuid` and `backoff`. The drivers and
 telemetry are nested Go modules so their dependencies stay out of the root:
-`sqlite/`, `postgres/`, `kurrentdb/` and `telemetry/`, plus the two example
-applications under `examples/`. The `go.work` file at the root points them
+`sqlite/`, `postgres/`, `mysql/`, `kurrentdb/` and `telemetry/`, plus the two
+example applications under `examples/`. The `go.work` file at the root points them
 at the local checkout, so a change to the root is visible in the nested
 modules without a replace directive.
 
@@ -27,23 +27,23 @@ builds on the version in its `go.mod`.
 
 ```bash
 # unit tests, all modules (what the Unit Tests workflow runs)
-go test -race ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+go test -race ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
 
 # formatting and vet, including the files that build only under the integration and bench tags
 gofmt -l $(git ls-files '*.go')
-go vet ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
-go vet -tags=integration,bench ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+go vet ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+go vet -tags=integration,bench ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
 
 # root module alone, on its minimum Go version
 GOWORK=off go test -race ./...
 ```
 
-The integration tests sit behind the `integration` build tag. The Postgres
-and KurrentDB tests start their database with testcontainers, so they need
+The integration tests sit behind the `integration` build tag. The Postgres,
+MySQL and KurrentDB tests start their database with testcontainers, so they need
 a running Docker daemon; the SQLite and memory tests need nothing beyond Go.
 
 ```bash
-go test -race -tags=integration -timeout 20m ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/...
+go test -race -tags=integration -timeout 20m ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/...
 ```
 
 CI runs the unit tests, `gofmt`, `go vet` and the integration tests on every

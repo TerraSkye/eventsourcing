@@ -264,8 +264,9 @@ type SegmentState struct {
 | `memory.NewAutomationStore()` | One process. Another process does not see its leases. |
 | `sqlite.NewAutomationStore(db)` | Every process that opens the same database file. Time is SQLite's clock in milliseconds. |
 | `postgres.NewAutomationStore(pool)` | Every instance on the database. `Acquire` locks candidate rows in key order, so instances acquiring at once wait rather than deadlock. Time is the database's clock. |
+| `mysql.NewAutomationStore(db)` | Every instance on the database, as on Postgres. |
 
-The SQL stores use three tables, created by `postgres.Schema` and `sqlite.Schema`. The Postgres DDL:
+The SQL stores use three tables, created by `postgres.Schema`, `mysql.Schema` and `sqlite.Schema`. The Postgres DDL:
 
 ```sql
 CREATE TABLE IF NOT EXISTS automation_segments (

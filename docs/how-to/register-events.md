@@ -1,6 +1,6 @@
 # How to register events for serialization
 
-Register event types so a persistent backend (SQLite, Postgres, KurrentDB) can save them and deserialize them by name when reading.
+Register event types so a persistent backend (SQLite, Postgres, MySQL, KurrentDB) can save them and deserialize them by name when reading.
 
 ## Why registration is needed
 

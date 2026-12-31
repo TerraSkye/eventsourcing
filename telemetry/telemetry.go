@@ -20,7 +20,7 @@ const (
 const (
 	// AttrDBSystemName identifies the database system behind an event
 	// store, following the OpenTelemetry semantic conventions, such as
-	// "postgresql" or "sqlite". Set it with [WithAttributes] on
+	// "postgresql", "mysql" or "sqlite". Set it with [WithAttributes] on
 	// [WithEventStoreTelemetry]; the store's spans and metrics then carry
 	// it. Unset, they carry none.
 	AttrDBSystemName = attribute.Key("db.system.name")

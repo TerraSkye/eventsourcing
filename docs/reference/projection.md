@@ -311,8 +311,9 @@ Optionally implemented by a `Store` to record events the runner skipped, so they
 | `memory.NewProjectionStore()` | Tests and in-memory read models. Cannot roll back `fn`'s writes, so handlers must be safe to apply twice; does not lock the segment while a batch runs, so a batch longer than `ClaimTTL` can lose its segment halfway. |
 | `sqlite.NewProjectionStore(db)` | Each `Commit` and `Reset` runs in one transaction; handlers write through `sqlite.Tx(ctx)`. |
 | `postgres.NewProjectionStore(pool)` | Each `Commit` and `Reset` runs in one transaction and locks the segment's row for the whole unit of work, so a slow batch delays a takeover rather than losing its work; handlers write through `postgres.Tx(ctx)`. |
+| `mysql.NewProjectionStore(db)` | As Postgres, with handlers writing through `mysql.Tx(ctx)`. A handler that ignores a deadlock, or a `Reset` that uses `TRUNCATE`, fails the `Commit` or `Reset`; see [mysql](./implementations/mysql.md#projection-store). |
 
-All three implement `DeadLetterStore`.
+All four implement `DeadLetterStore`.
 
 ## Errors
 

@@ -65,7 +65,7 @@
 //	})
 //
 // The Store keeps which instance holds which segment, and pauses: a
-// postgres or sqlite store shares them between every instance on the
+// postgres, mysql or sqlite store shares them between every instance on the
 // database, memory.NewAutomationStore keeps them in one process.
 //
 //	go todoList.Run(ctx)

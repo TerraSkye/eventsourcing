@@ -6,7 +6,7 @@ v0.5.0 removes `EventBus` and its four implementations. Move each subscription t
 
 A bus subscription and a runner both call an `EventHandler` for every new event of the types it asks for. The runner is the durable one:
 
-- It keeps a checkpoint per projection in a projection store, and on SQLite and Postgres commits it in the same transaction as the handler's writes through `sqlite.Tx(ctx)` / `postgres.Tx(ctx)`, so those writes happen exactly once.
+- It keeps a checkpoint per projection in a projection store, and on SQLite, Postgres and MySQL commits it in the same transaction as the handler's writes through `sqlite.Tx(ctx)` / `postgres.Tx(ctx)` / `mysql.Tx(ctx)`, so those writes happen exactly once.
 - It retries a failing event with backoff instead of reporting it on a channel that drops errors when full, and can skip and dead-letter it instead (`OnError`).
 - It rebuilds the read model when you bump `Version`, and spreads one projection over several instances with `Segments`.
 - It reports what it is doing with `Status()`, and lets a caller wait for a write with `WaitUntil`.
@@ -45,7 +45,7 @@ go runner.Run(ctx)
 | `bus.Errors()` | `Definition.OnError` for what happens to a failing event, `Definition.Logger` and `runner.Status()` to see it |
 | Closing the subscription's context | Cancelling the context passed to `runner.Run` |
 
-The store argument is the event store, which every store implements `GlobalReader` for. The projection store keeps the checkpoint: `sqlite.NewProjectionStore(db)` or `postgres.NewProjectionStore(pool)` next to a read model in that database, or `memory.NewProjectionStore()` when the checkpoint need not survive a restart, such as a read model kept in memory and rebuilt at startup. KurrentDB has no projection store; keep the checkpoint in one of the others.
+The store argument is the event store, which every store implements `GlobalReader` for. The projection store keeps the checkpoint: `sqlite.NewProjectionStore(db)`, `postgres.NewProjectionStore(pool)` or `mysql.NewProjectionStore(db)` next to a read model in that database, or `memory.NewProjectionStore()` when the checkpoint need not survive a restart, such as a read model kept in memory and rebuilt at startup. KurrentDB has no projection store; keep the checkpoint in one of the others.
 
 ## Where the runner starts
 

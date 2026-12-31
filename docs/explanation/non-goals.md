@@ -4,7 +4,7 @@ Some features are left out on purpose. Each entry says why, and where the door i
 
 | Not doing | Why | The door left open |
 |---|---|---|
-| Pluggable codecs, per-store serialization options | One encoding, set in one place, so four stores cannot drift apart | `EncodeEvent` / `DecodeEvent` is the single seam if that ever changes |
+| Pluggable codecs, per-store serialization options | One encoding, set in one place, so five stores cannot drift apart | `EncodeEvent` / `DecodeEvent` is the single seam if that ever changes |
 | Protobuf, MessagePack, CBOR, gob | They conflict with plain Go structs as events, and with reading stored events as JSON; gob is not stable across releases | none |
 | An upcaster chain | Versioned event types are the stance, and each consumer decides what an old version means. A change in shape only is handled by the type itself with [`UnmarshalJSON`](../how-to/reshape-events-with-unmarshaljson.md) | A `RegisterUpcaster[From, To](fn)` applied inside `DecodeEvent` would not break anything |
 | Serialized context values in events | Correlation and causation are first-class `Envelope` fields, and `WithEnvelope(ctx)` rebuilds the rest for a handler | none |

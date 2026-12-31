@@ -5,8 +5,8 @@
 This is pre-1.0 software. Only the latest minor release receives security
 fixes; at the time of writing that is the v0.5 line. Older minors are not
 patched: upgrade to the latest release, reading the changelog for the
-breaks on the way. The nested modules (`sqlite`, `postgres`, `kurrentdb`,
-`telemetry`) follow the root module's version and are fixed together with
+breaks on the way. The nested modules (`sqlite`, `postgres`, `mysql`,
+`kurrentdb`, `telemetry`) follow the root module's version and are fixed together with
 it.
 
 ## Reporting a vulnerability

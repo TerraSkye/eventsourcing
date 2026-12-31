@@ -178,8 +178,8 @@ type Definition[T any] struct {
 	// Store keeps segment leases and pauses for the default scheduler; it
 	// decides how far they reach. memory.NewAutomationStore keeps them in
 	// this process, which is right for tests and for an automation that
-	// runs in one process only; sqlite.NewAutomationStore and
-	// postgres.NewAutomationStore share them between every process on the
+	// runs in one process only; the NewAutomationStore of the
+	// sqlite, postgres and mysql packages share them between every process on the
 	// same database. Required with TodoList.
 	Store Store
 

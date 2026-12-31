@@ -75,6 +75,7 @@ Complete API documentation.
 - **Implementations**
   - [memory.EventStore](./reference/implementations/memory-store.md)
   - [postgres.EventStore](./reference/implementations/postgres-store.md)
+  - [mysql.EventStore](./reference/implementations/mysql.md)
   - [sqlite.EventStore](./reference/implementations/sqlite.md)
   - [kurrentdb.EventStore](./reference/implementations/kurrentdb.md)
 
