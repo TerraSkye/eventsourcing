@@ -14,8 +14,8 @@ var _ automation.Store = (*AutomationStore)(nil)
 // AutomationStore is an in-process [automation.Store]: leases, pauses and
 // fairness in memory, no table. It is the store for tests and for an
 // automation that runs in one process; a second process would not see its
-// leases, so use the sqlite or postgres AutomationStore when several
-// processes run the automation. Create it with [NewAutomationStore] and
+// leases, so use the sqlite, postgres or mysql AutomationStore when
+// several processes run the automation. Create it with [NewAutomationStore] and
 // pass it as [automation.Definition.Store].
 type AutomationStore struct {
 	mu        sync.Mutex

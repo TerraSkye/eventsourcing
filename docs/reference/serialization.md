@@ -42,6 +42,7 @@ Reading an event is `DecodeEvent(name, payload)` and `DecodeMetadata(metadata)`.
 | `memory` | The encoded bytes, decoded again on every read, so each read returns its own copy |
 | `sqlite` | The encoded bytes, in `BLOB` columns |
 | `postgres` | The encoded bytes, in `BYTEA` columns |
+| `mysql` | The encoded bytes, in `LONGBLOB` columns |
 | `kurrentdb` | The event's data, with content type JSON, and its user metadata. The metadata also carries the envelope's chain, under KurrentDB's `$correlationId` and `$causationId` keys |
 
 ## Writing a store

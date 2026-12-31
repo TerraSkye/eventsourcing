@@ -7,7 +7,7 @@ Some errors leave it unknown whether the events were stored. Find out before you
 An error from `Save` or `Dispatch` usually means nothing was stored: a revision conflict, a business-rule violation, an unregistered event. A few errors do not say:
 
 - **`Dispatch` returns a context error after the handler started.** `Dispatch` stops waiting when its context is cancelled or times out, but the handler carries on, and may save its events after `Dispatch` has returned. A command whose context ends while it is still queued does not run.
-- **The database connection fails during `COMMIT`** on Postgres or SQLite, or the commit times out. The commit may have been applied before the error reached you.
+- **The database connection fails during `COMMIT`** on Postgres, MySQL or SQLite, or the commit times out. The commit may have been applied before the error reached you.
 - **A KurrentDB append fails after its retries**, or its context ends while one is in flight. The KurrentDB store retries transient errors itself, with the same event IDs, but the last attempt may still have been written.
 
 In each case the events may be in the store, and a blind retry could add them a second time.
@@ -31,7 +31,7 @@ What the retry returns depends on the store and the stream state:
 | A `*StreamRevisionConflictError` for a `Revision`, or `ErrStreamExists` for `NoStream` | The stream moved on, either by the first attempt or by another writer. Look for the first event's ID, below |
 | Another error | Handle it as usual |
 
-Under `Any` there is no stream state to conflict with: Postgres, SQLite and the memory store append the events a second time. Look for the event ID before retrying a `Save` under `Any`.
+Under `Any` there is no stream state to conflict with: Postgres, MySQL, SQLite and the memory store append the events a second time. Look for the event ID before retrying a `Save` under `Any`.
 
 ### Look for the event ID
 

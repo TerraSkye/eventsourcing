@@ -21,6 +21,12 @@ release may break the API; every break is listed under **Breaking**.
 - The memory, `postgres`, `sqlite` and `kurrentdb` event stores implement
   `BackwardReader`. In Postgres and SQLite the read is one
   `ORDER BY id DESC` query with the filters in SQL.
+- Package `mysql`, its own module: an event store, a projection store and
+  an automation store on MySQL 5.7 and later, built on `database/sql` and
+  `go-sql-driver/mysql`. `mysql.CreateTables` creates the tables, and
+  projection handlers write through `mysql.Tx(ctx)`. A batch whose
+  transaction MySQL ended early (a deadlock the handler ignored, or DDL such
+  as `TRUNCATE`) fails instead of moving the checkpoint.
 
 ### Fixed
 

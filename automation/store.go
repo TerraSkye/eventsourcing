@@ -9,8 +9,8 @@ import (
 // leases of the default scheduler (which instance holds each key, until
 // when, and when a key may run again), whether the automation is paused,
 // and what each instance last reported, for a dashboard. The memory,
-// sqlite and postgres packages each provide one as AutomationStore: the
-// memory one for an automation that runs in one process, the SQL ones for
+// sqlite, postgres and mysql packages each provide one as AutomationStore:
+// the memory one for an automation that runs in one process, the SQL ones for
 // instances that share a database and divide segments between them.
 // automationtest.StoreAcceptanceTest checks an implementation against
 // this contract.

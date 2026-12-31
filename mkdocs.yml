@@ -81,6 +81,7 @@ nav:
       - Implementations:
           - memory.EventStore: reference/implementations/memory-store.md
           - postgres.EventStore: reference/implementations/postgres-store.md
+          - mysql: reference/implementations/mysql.md
           - sqlite: reference/implementations/sqlite.md
           - kurrentdb.EventStore: reference/implementations/kurrentdb.md
   - Explanation:

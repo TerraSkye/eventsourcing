@@ -58,4 +58,4 @@ They share `db`, which belongs to the caller: their `Close` methods do not close
 
 ## When to use something else
 
-SQLite fits one process. When several processes compete for projection segments or share the log, use [postgres](./postgres-store.md) or KurrentDB.
+SQLite fits one process. When several processes compete for projection segments or share the log, use [postgres](./postgres-store.md), [mysql](./mysql.md) or KurrentDB.

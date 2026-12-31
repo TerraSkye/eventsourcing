@@ -90,6 +90,7 @@ Because of the no-gaps rule, a reader that checkpoints `Next` never misses an ev
 | [memory](./implementations/memory-store.md) | The event's index in the global slice, plus one. | A single slice under a mutex. |
 | [sqlite](./implementations/sqlite.md) | The `events` table's `id`. | SQLite commits one writer at a time. Filters run in SQL. |
 | [postgres](./implementations/postgres-store.md) | The `events` table's `id`. | Every append takes one shared advisory lock until commit, so ids become visible in order. Filters run in SQL. |
+| [mysql](./implementations/mysql.md) | The `events` table's `id`. | Every append locks one shared row until commit, so ids become visible in order. Filters run in SQL. |
 | [kurrentdb](./implementations/kurrentdb.md) | The record's commit position in `$all`; not dense. | KurrentDB only makes a position readable once everything before it is. Filters run in Go, scanning at most 4096 records per call; KurrentDB's own records are skipped. |
 
 ## Related

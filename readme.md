@@ -17,7 +17,7 @@ Event sourcing and CQRS for Go, built around a functional `decide`/`evolve` core
 - **Generics, not `interface{}`.** Command handlers, query handlers and event handlers are typed end to end. A handler for `CreateTask` can't be called with anything else.
 - **Optimistic concurrency built in.** Every save states an expectation (`Any`, `NoStream`, `StreamExists`, `Revision(n)`); conflicts come back as a typed error, and handlers can retry with backoff.
 - **Projections that catch up, checkpoint and rebuild.** A `projection.Runner` reads the global log in order, keeps a checkpoint per read model, rebuilds on a version bump, and can be segmented across instances when one can't keep up.
-- **Stores you can grow into.** Start with `memory` in tests and `sqlite` on your laptop; move to `postgres` or `kurrentdb` when several processes share the log. Every store passes the same acceptance suite.
+- **Stores you can grow into.** Start with `memory` in tests and `sqlite` on your laptop; move to `postgres`, `mysql` or `kurrentdb` when several processes share the log. Every store passes the same acceptance suite.
 - **Batteries included, dependencies isolated.** OpenTelemetry traces and metrics, `slog` middleware and a test suite for stores ship in the repo. Drivers live in separate Go modules, so the root module pulls in only `uuid` and `backoff`.
 
 ## Install
@@ -169,7 +169,7 @@ res, _ := bus.Dispatch(ctx, CreateTask{TaskID: uuid.New(), Title: "Ship it"})
 _ = runner.WaitUntil(ctx, res.GlobalPosition)
 ```
 
-The runner polls the log in batches, commits the checkpoint with each batch (inside the same transaction as your writes on SQLite and Postgres), and rebuilds the read model when you bump `Definition.Version`. Set `Segments` to spread one projection across several instances. See [Part 4 of the tutorial](https://terraskye.github.io/eventsourcing/tutorials/04-projections/) and [Rebuild without downtime](https://terraskye.github.io/eventsourcing/how-to/rebuild-without-downtime/).
+The runner polls the log in batches, commits the checkpoint with each batch (inside the same transaction as your writes on SQLite, Postgres and MySQL), and rebuilds the read model when you bump `Definition.Version`. Set `Segments` to spread one projection across several instances. See [Part 4 of the tutorial](https://terraskye.github.io/eventsourcing/tutorials/04-projections/) and [Rebuild without downtime](https://terraskye.github.io/eventsourcing/how-to/rebuild-without-downtime/).
 
 ### Queries
 
@@ -182,6 +182,7 @@ The query side mirrors the command side with a typed `QueryBus` and `QueryGatewa
 | `memory` | Unit tests of handlers and aggregates | ✓ | ✓ | In the root module. Not durable. |
 | `sqlite` | Local development, tutorials, tests that need real transactions, single-process services | ✓ | ✓ | Pure Go driver (`modernc.org/sqlite`), no C toolchain. One file, or `":memory:"`. WAL mode; replicate with Litestream. |
 | `postgres` | Production with several processes sharing the log | ✓ | ✓ | `pgx/v5`. Appends are serialized under an advisory lock so the global log has no gaps; expect lower write throughput on a very busy store. |
+| `mysql` | Production with several processes sharing the log, on MySQL 5.7 or later | ✓ | ✓ | `database/sql` with `go-sql-driver/mysql`. Appends are serialized under a row lock, as on Postgres. |
 | `kurrentdb` | Production on KurrentDB / EventStoreDB | ✓ | – | Uses the official Go client. Projections keep their checkpoints in another package's projection store. |
 
 Every store is run against the shared acceptance suite in [`eventsourcingtest`](eventsourcingtest), which checks ordering, revisions, concurrent saves, paging, filters and iterator cleanup.
@@ -202,7 +203,15 @@ _, err = pool.Exec(ctx, postgres.Schema)
 store := postgres.NewEventStore(pool)
 ```
 
-Projection handlers on SQLite and Postgres write through `sqlite.Tx(ctx)` / `postgres.Tx(ctx)` so the read model and the checkpoint commit together.
+**MySQL:**
+
+```go
+db, err := sql.Open("mysql", dsn)
+err = mysql.CreateTables(ctx, db)
+store := mysql.NewEventStore(db)
+```
+
+Projection handlers on SQLite, Postgres and MySQL write through `sqlite.Tx(ctx)`, `postgres.Tx(ctx)` and `mysql.Tx(ctx)` so the read model and the checkpoint commit together.
 
 ## Package map
 
@@ -211,7 +220,7 @@ Projection handlers on SQLite and Postgres write through `sqlite.Tx(ctx)` / `pos
 | `eventsourcing` (root) | `Command`, `Event`, `Envelope`, `EventStore`, `GlobalReader`, `EventHandler`, command/query buses, `NewCommandHandler`, middleware, event registry, `Iterator`, stream states and typed errors |
 | `projection` | `Definition`, `Runner`, `Store`; checkpoints, leases, segments, rebuilds, replay, error policies, dead-lettering |
 | `automation` | Background workers that claim items from a todo-list read model and act on them (process managers, scheduled follow-ups) |
-| `memory`, `sqlite`, `postgres`, `kurrentdb` | One package per backend, each with `NewEventStore` and, where supported, `NewProjectionStore` and `NewAutomationStore` |
+| `memory`, `sqlite`, `postgres`, `mysql`, `kurrentdb` | One package per backend, each with `NewEventStore` and, where supported, `NewProjectionStore` and `NewAutomationStore` |
 | `telemetry` | OpenTelemetry spans and metrics for command handlers, query handlers, event handlers, event stores, projections and automations |
 | `logging` | `slog` middleware for commands, queries and events |
 | `eventsourcingtest`, `projection/projectiontest`, `automation/automationtest` | Acceptance suites and fakes for testing your own implementations |
@@ -263,20 +272,20 @@ No pluggable codecs or binary encodings (events are JSON, through `EncodeEvent` 
 This is pre-1.0 software under active development by a single maintainer. It is well tested and documented, but:
 
 - A minor release may break the API. Every break is listed under **Breaking** in the [changelog](CHANGELOG.md), with the old and new names side by side.
-- Nested modules (`sqlite`, `postgres`, `kurrentdb`, `telemetry`) are tagged alongside the root (`sqlite/v0.2.0` with `v0.2.0`) and require the matching root version.
+- Nested modules (`sqlite`, `postgres`, `mysql`, `kurrentdb`, `telemetry`) are tagged alongside the root (`sqlite/v0.2.0` with `v0.2.0`) and require the matching root version.
 - Pin a version and read the changelog before upgrading.
 
 ## Development
 
 ```bash
 # unit tests, all modules
-go test -race ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+go test -race ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
 
-# integration tests (Postgres and KurrentDB via testcontainers; needs Docker)
-go test -race -tags=integration -timeout 20m ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/...
+# integration tests (Postgres, MySQL and KurrentDB via testcontainers; needs Docker)
+go test -race -tags=integration -timeout 20m ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/...
 
-# benchmarks (Postgres and KurrentDB via testcontainers; see BENCHMARKS.md)
-go test -tags=bench -run '^$' -bench . -benchmem -timeout 60m ./memory/ ./sqlite/ ./postgres/ ./kurrentdb/
+# benchmarks (Postgres, MySQL and KurrentDB via testcontainers; see BENCHMARKS.md)
+go test -tags=bench -run '^$' -bench . -benchmem -timeout 60m ./memory/ ./sqlite/ ./postgres/ ./mysql/ ./kurrentdb/
 
 # root module alone, on its minimum Go version
 GOWORK=off go test -race ./...

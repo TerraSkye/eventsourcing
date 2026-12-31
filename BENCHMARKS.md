@@ -14,7 +14,7 @@ fast. One command runs them on every backend:
 
 ```bash
 go test -tags=bench -run '^$' -bench . -benchmem -count=6 -timeout 60m \
-    ./memory/ ./sqlite/ ./postgres/ ./kurrentdb/ | tee new.txt
+    ./memory/ ./sqlite/ ./postgres/ ./mysql/ ./kurrentdb/ | tee new.txt
 go run golang.org/x/perf/cmd/benchstat@latest new.txt
 ```
 
@@ -23,7 +23,7 @@ measure one backend, and `-bench 'EventStore/Append'` to run one group.
 To compare a change, run the same command on both commits and pass both
 files to benchstat: `benchstat old.txt new.txt`.
 
-The Postgres and KurrentDB benchmarks start their database in Docker, with
+The Postgres, MySQL and KurrentDB benchmarks start their database in Docker, with
 the same testcontainers setup as the integration tests: those packages'
 `main_test.go`, which starts the container in `TestMain`, builds under
 `integration || bench`. `-tags=bench` alone therefore builds the
@@ -58,12 +58,12 @@ Some details:
 - Appends state the exact revision, `Revision(0)` for a new stream, as
   `NewCommandHandler` does. Writers never share a stream, so there are no
   conflicts; the benchmark measures the store, not retries.
-- The Postgres pool allows 64 connections, so the 32 writers wait on the
+- The Postgres and MySQL pools allow 64 connections, so the 32 writers wait on the
   append lock and not on the pool. pgxpool's default is the number of CPUs.
 - The projection's handler writes the event to a read model in the
   projection store's database, as a real projection does: it upserts a
   `benchmark_rows` row per stream holding the version applied, through
-  `sqlite.Tx` or `postgres.Tx`, so in the transaction that commits the
+  `sqlite.Tx`, `postgres.Tx` or `mysql.Tx`, so in the transaction that commits the
   checkpoint. The memory backend keeps the rows in a map under a mutex.
   Without a write, catch-up measures reading alone, which is the one cost
   segments multiply.
@@ -75,12 +75,16 @@ Some details:
   that wires appends to `Runner.Nudge` does. Without a nudge, the wait is
   up to `Definition.PollInterval` (1 s by default) longer. The latency
   includes the handler's row write and the projection store's commit of
-  the batch, on SQLite and Postgres one transaction.
+  the batch, on SQLite, Postgres and MySQL one transaction.
 - The KurrentDB store has no projection store, so it runs only the
   `EventStore` benchmarks. It shares one container across benchmarks, and
   reads the global log after the head it found before seeding.
 
 ## Results
+
+MySQL was measured later, on another machine, and has [its own
+section](#mysql) with Postgres and SQLite measured next to it. Do not
+compare its figures with the tables up to there.
 
 Medians of `-count=6`, with benchstat's 95% confidence interval where it
 is wider than ±5%. Database containers ran on the same machine as the
@@ -157,3 +161,109 @@ projection on Postgres when its handler writes; on SQLite, don't.
 | memory | 0.0022 | 0.0074 ±4% |
 | SQLite | 0.10 | 1.29 |
 | Postgres | 0.37 | 0.66 ±14% |
+
+## MySQL
+
+Measured on a slower machine than the results above, so Postgres and SQLite
+ran there too: compare within these tables only. Postgres reaches between a
+third and a bit over half of its speed above here.
+
+| | |
+|---|---|
+| Date | 2026-12-31 |
+| CPU | Intel Core i9-9900KF @ 3.60GHz (16 threads), `x86_64` |
+| Disk | Kingston A2000 NVMe SSD, almost full; `fdatasync` of 4 KiB 0.3 ms median, 0.7 ms p99 |
+| OS | Linux 5.15.0-208-generic |
+| Go | go1.26.1 linux/amd64 |
+| MySQL | 5.7.44 (`mysql:5.7`) and 8.4.13 (`mysql:8.4`), default configuration |
+| Driver | `go-sql-driver/mysql` v1.9.3, default DSN options |
+| Postgres | 16.16 (`postgres:16-alpine`), default configuration |
+| SQLite | as above |
+| Docker | 28.1.1 |
+
+The backends ran one after another. Figures are medians of 6 runs, and of 3
+for catch-up. Appends are medians of 9 runs that alternated between the
+backends, after stalls of the disk had spoiled some of a first series;
+SQLite's kept varying, so its row has all 15 runs and their range. A range
+is also given where other runs differed by more than 15% from the median.
+
+### Append throughput (events/s)
+
+| Backend | 1 stream, 1 writer | 1,000 streams, 32 writers |
+|---|---:|---:|
+| MySQL 5.7 | 1.09k (0.27k to 1.11k) | 2.47k |
+| MySQL 8.4 | 564 | 585 |
+| MySQL 8.4, `--skip-log-bin` | 1.11k | 2.54k (1.37k to 2.56k) |
+| Postgres | 2.92k | 5.34k |
+| SQLite | 7.05k (2.1k to 7.5k) | 5.23k (1.7k to 6.8k) |
+
+MySQL 5.7 appends at 37% of the speed of Postgres with one writer and 46%
+with 32. MySQL 8.4 is slower still because it has the binary log on by
+default and 5.7 does not: without it the two are equal. With it, every
+commit also syncs the binary log, while it holds the append lock, so 32 writers append no faster than
+one. A production server with replication or point-in-time recovery needs
+the binary log, on 5.7 as well; 5.7 was not measured with it, but expect
+figures nearer the 8.4 row.
+
+### LoadStream latency (time to read the whole stream)
+
+| Backend | 10 events | 100 events | 1,000 events | 10,000 events |
+|---|---:|---:|---:|---:|
+| MySQL 5.7 | 220 µs | 648 µs | 3.86 ms | 35.1 ms |
+| MySQL 8.4 | 204 µs | 635 µs | 3.86 ms | 35.2 ms |
+| Postgres | 181 µs | 526 µs | 3.51 ms | 32.8 ms |
+| SQLite | 83.5 µs | 529 µs | 5.06 ms | 52.8 ms |
+
+### ReadAll throughput (events/s)
+
+| Backend | Limit 100 | Limit 500 | Limit 2,000 |
+|---|---:|---:|---:|
+| MySQL 5.7 | 138k | 229k | 267k |
+| MySQL 8.4 | 145k | 234k | 274k |
+| Postgres | 196k | 283k | 317k |
+| SQLite | 165k | 190k | 192k |
+
+Reading is close to Postgres: 7 to 23% slower for a stream, 14 to 30%
+slower for the global log, and closer the larger the page.
+
+### Projection catch-up, a row written per event, 100,000 events (events/s)
+
+| Backend | 1 segment | 4 segments | 16 segments |
+|---|---:|---:|---:|
+| MySQL 5.7 | 7.32k | 18.3k | 18.6k |
+| MySQL 8.4 | 6.99k | 15.2k (7.9k to 18.1k) | 18.4k |
+| Postgres | 12.9k | 30.6k | 29.5k |
+| SQLite | 59.3k | 27.5k | 9.76k |
+
+MySQL behaves as Postgres does, at 50 to 65% of its speed: the row writes
+are most of the cost, 4 segments run them in parallel, and 16 add little or
+nothing. The binary log hardly matters here, as a batch commits once.
+
+### Command to live (ms)
+
+| Backend | p50 | p99 |
+|---|---:|---:|
+| MySQL 5.7 | 2.32 | 3.80 (3.5 to 6.8) |
+| MySQL 8.4 | 4.55 (4.1 to 5.9) | 17.2 (7.0 to 40) |
+| Postgres | 0.83 | 1.23 |
+| SQLite | 0.30 | 0.70 |
+
+### With `interpolateParams=true`
+
+By default the driver prepares, executes and closes every statement that has
+parameters. With `interpolateParams=true` in the DSN it sends the statement
+in one round trip, which shows wherever there are many small ones. Medians
+of 5 runs, and of 3 for catch-up:
+
+| Benchmark | Default | `interpolateParams=true` | |
+|---|---:|---:|---:|
+| Append, 1 writer, 5.7 | 1.09k | 1.27k | +17% |
+| Append, 32 writers, 5.7 | 2.47k | 3.61k | +46% |
+| Append, 1 writer, 8.4 | 564 | 581 | +3% |
+| Append, 32 writers, 8.4 | 585 | 616 | +5% |
+| LoadStream, 10 events, 5.7 | 45.4k | 63.8k | +41% |
+| LoadStream, 10 events, 8.4 | 49.1k | 70.8k | +44% |
+| Catch-up, 1 segment, 8.4 | 6.99k | 11.9k | +71% |
+
+All in events/s. The integration tests run the event store with this option
+too.

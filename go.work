@@ -5,6 +5,7 @@ use (
 	./examples/dashboard
 	./examples/todolist
 	./kurrentdb
+	./mysql
 	./postgres
 	./sqlite
 	./telemetry

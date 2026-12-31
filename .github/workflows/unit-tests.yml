@@ -20,7 +20,7 @@ jobs:
           cache: true
 
       - name: Run unit tests
-        run: go test -race -v ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+        run: go test -race -v ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
 
   lint:
     runs-on: ubuntu-latest
@@ -44,11 +44,11 @@ jobs:
           fi
 
       - name: Vet
-        run: go vet ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+        run: go vet ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
 
       - name: Vet the integration tests and benchmarks
         # They build only under these tags, so the step above skips them.
-        run: go vet -tags=integration,bench ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
+        run: go vet -tags=integration,bench ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/... ./examples/todolist/... ./examples/dashboard/...
 
   root-minimum-go:
     # The root module promises to build on the Go version in its go.mod, so a
