@@ -23,4 +23,21 @@ jobs:
           cache: true
 
       - name: Run all tests (including testcontainers-based integration tests)
-        run: go test -race -v -timeout 20m -tags=integration ./... ./postgres/... ./mysql/... ./kurrentdb/... ./telemetry/... ./sqlite/...
+        run: go test -race -v -timeout 20m -tags=integration ./... ./postgres/... ./kurrentdb/... ./telemetry/... ./sqlite/...
+
+  mysql:
+    # On a runner of its own: it starts two MySQL servers, and that load next
+    # to the other stores' tests makes their leases expire early.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.work
+          cache: true
+
+      - name: Run the MySQL tests (5.7 and 8.4)
+        run: go test -race -v -timeout 20m -tags=integration ./mysql/...
