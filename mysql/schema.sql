@@ -97,12 +97,22 @@ CREATE TABLE IF NOT EXISTS projection_dead_letters (
 -- and per segment holding dead letters of the stream, whether it tried the
 -- request and the error it got.
 CREATE TABLE IF NOT EXISTS projection_replays (
-    id        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    id        BIGINT UNSIGNED NOT NULL,
     name      VARBINARY(255)  NOT NULL,
     stream_id VARBINARY(512)  NOT NULL,
     PRIMARY KEY (id),
     KEY projection_replays_stream (name, stream_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- The number of the last replay request, in one row. An AUTO_INCREMENT would
+-- start over from the highest row left when MySQL 5.7 restarts.
+CREATE TABLE IF NOT EXISTS projection_replay_counter (
+    id   TINYINT UNSIGNED NOT NULL,
+    last BIGINT UNSIGNED  NOT NULL DEFAULT 0,
+    PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+INSERT IGNORE INTO projection_replay_counter (id) VALUES (1);
 
 CREATE TABLE IF NOT EXISTS projection_replay_segments (
     replay  BIGINT UNSIGNED NOT NULL,
@@ -118,11 +128,13 @@ CREATE TABLE IF NOT EXISTS projection_replay_segments (
 -- owner and epoch fence the current lease, which runs until lease_until;
 -- paused_until holds a Deferred pause, 0 for none. first_seen and
 -- last_served order the fair hand-out across group_key and segment_key;
--- last_served is NULL until the segment is first served.
+-- last_served is NULL until the segment is first served. A key too long for
+-- segment_key is stored there cut off with its hash, and in full in long_key.
 CREATE TABLE IF NOT EXISTS automation_segments (
     name         VARBINARY(255)  NOT NULL,
     segment_key  VARBINARY(512)  NOT NULL,
-    group_key    VARBINARY(512)  NOT NULL DEFAULT '',
+    long_key     LONGBLOB        NULL,
+    group_key    LONGBLOB        NOT NULL,
     owner        VARBINARY(255)  NOT NULL DEFAULT '',
     epoch        BIGINT          NOT NULL DEFAULT 0,
     lease_until  BIGINT          NOT NULL DEFAULT 0,

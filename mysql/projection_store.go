@@ -38,38 +38,56 @@ func NewProjectionStore(db *sql.DB) *ProjectionStore {
 }
 
 // Declare implements [projection.Store]: it creates the segment rows for
-// name on first use, and verifies the count has not changed since. INSERT
-// IGNORE lets two instances declaring at once both succeed.
+// name on first use, and verifies the count has not changed since.
+//
+// The rows go in with one INSERT that fails when any of them exists, so of
+// two instances declaring at once one creates all of its rows and the other
+// none. The other's INSERT waits for the first to commit, so the count it
+// then reads is the first one's.
 func (s *ProjectionStore) Declare(ctx context.Context, name string, segments int, replayUntil uint64) error {
-	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM projection_segments WHERE name = ?`, name).Scan(&count); err != nil {
-		return fmt.Errorf("mysql: declare %q: count segments: %w", name, err)
+	count, err := s.countSegments(ctx, name)
+	if err != nil {
+		return err
 	}
 
-	if count != 0 {
-		if count != segments {
-			return projection.ErrSegmentsChanged
+	if count == 0 {
+		values := make([]string, segments)
+		args := make([]any, 0, 3*segments)
+
+		for i := range segments {
+			values[i] = `(?, ?, ?, ` + nowMS + `)`
+			args = append(args, name, i, replayUntil)
 		}
 
-		return nil
+		_, err := execRetry(ctx, s.db,
+			`INSERT INTO projection_segments (name, segment, replay_until, heartbeat) VALUES `+strings.Join(values, ", "),
+			args...,
+		)
+		if err == nil {
+			return nil
+		}
+		if !isMySQLError(err, errDuplicateEntry) {
+			return fmt.Errorf("mysql: declare %q: %w", name, err)
+		}
+		if count, err = s.countSegments(ctx, name); err != nil {
+			return err
+		}
 	}
 
-	values := make([]string, segments)
-	args := make([]any, 0, 3*segments)
-
-	for i := range segments {
-		values[i] = `(?, ?, ?, ` + nowMS + `)`
-		args = append(args, name, i, replayUntil)
-	}
-
-	if _, err := execRetry(ctx, s.db,
-		`INSERT IGNORE INTO projection_segments (name, segment, replay_until, heartbeat) VALUES `+strings.Join(values, ", "),
-		args...,
-	); err != nil {
-		return fmt.Errorf("mysql: declare %q: %w", name, err)
+	if count != segments {
+		return projection.ErrSegmentsChanged
 	}
 
 	return nil
+}
+
+func (s *ProjectionStore) countSegments(ctx context.Context, name string) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM projection_segments WHERE name = ?`, name).Scan(&count); err != nil {
+		return 0, fmt.Errorf("mysql: declare %q: count segments: %w", name, err)
+	}
+
+	return count, nil
 }
 
 // Claim implements [projection.Store]. MySQL has no UPDATE ... RETURNING, so
@@ -133,7 +151,10 @@ func (s *ProjectionStore) Claim(ctx context.Context, l projection.Lease, ttl tim
 // Commit implements [projection.Store]. It runs fn in a transaction that
 // first locks the segment's row and checks l still holds it; fn reaches that
 // transaction with [Tx]. A deadlock is not retried here, as that would run
-// the handlers again: Commit returns it and the runner retries the batch.
+// the handlers again. Commit returns the handler's error, and the runner
+// treats a deadlock like any other: it applies the batch's events one by
+// one, and an event that fails again falls under
+// [projection.Definition.OnError].
 func (s *ProjectionStore) Commit(ctx context.Context, l projection.Lease, cp projection.Checkpoint, status projection.Status, fn func(ctx context.Context) error) error {
 	return runTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := lockOwned(ctx, tx, l); err != nil {
@@ -149,7 +170,7 @@ func (s *ProjectionStore) Commit(ctx context.Context, l projection.Lease, cp pro
 			    phase = ?, head = ?, last_error = ?, heartbeat = `+nowMS+`
 			WHERE name = ? AND segment = ?`,
 			cp.Position, cp.Version, cp.ReplayUntil, cp.Fingerprint,
-			status.Phase.String(), status.Head, nullString(status.LastError),
+			status.Phase.String(), status.Head, nullText(status.LastError),
 			l.Name, l.Segment,
 		); err != nil {
 			return fmt.Errorf("mysql: store checkpoint of %q segment %d: %w", l.Name, l.Segment, err)
@@ -164,72 +185,84 @@ func (s *ProjectionStore) Commit(ctx context.Context, l projection.Lease, cp pro
 // finish first, and concurrent Resets cannot deadlock. wipe reaches the
 // transaction with [Tx]. MySQL evaluates the SET assignments left to right,
 // so replay_until takes the position before it is zeroed.
+//
+// A Commit can hold its row for longer than innodb_lock_wait_timeout. Reset
+// then starts over and waits again, until ctx ends. It only does so while it
+// is locking the rows, so wipe runs once.
 func (s *ProjectionStore) Reset(ctx context.Context, l projection.Lease, newVersion int, wipe func(ctx context.Context) error) error {
-	return runTx(ctx, s.db, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT segment, owner, epoch FROM projection_segments
-			WHERE name = ? ORDER BY segment FOR UPDATE`,
-			l.Name,
-		)
-		if err != nil {
-			return fmt.Errorf("mysql: lock segments of %q: %w", l.Name, err)
-		}
-
-		held := false
-
-		for rows.Next() {
-			var (
-				segment int
-				owner   sql.NullString
-				epoch   uint64
+	for {
+		locked := false
+		err := runTx(ctx, s.db, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, `
+				SELECT segment, owner, epoch FROM projection_segments
+				WHERE name = ? ORDER BY segment FOR UPDATE`,
+				l.Name,
 			)
-			if err := rows.Scan(&segment, &owner, &epoch); err != nil {
-				_ = rows.Close()
+			if err != nil {
 				return fmt.Errorf("mysql: lock segments of %q: %w", l.Name, err)
 			}
 
-			held = held || segment == l.Segment && owner.Valid && owner.String == l.Owner && epoch == l.Epoch
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("mysql: lock segments of %q: %w", l.Name, err)
-		}
+			held := false
 
-		if !held {
-			return projection.ErrClaimLost
-		}
-		if err := callInTx(ctx, tx, wipe); err != nil {
+			for rows.Next() {
+				var (
+					segment int
+					owner   sql.NullString
+					epoch   uint64
+				)
+				if err := rows.Scan(&segment, &owner, &epoch); err != nil {
+					_ = rows.Close()
+					return fmt.Errorf("mysql: lock segments of %q: %w", l.Name, err)
+				}
+
+				held = held || segment == l.Segment && owner.Valid && owner.String == l.Owner && epoch == l.Epoch
+			}
+			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+				return fmt.Errorf("mysql: lock segments of %q: %w", l.Name, err)
+			}
+
+			if !held {
+				return projection.ErrClaimLost
+			}
+			locked = true
+
+			if err := callInTx(ctx, tx, wipe); err != nil {
+				return err
+			}
+
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE projection_segments
+				SET replay_until = GREATEST(replay_until, position), position = 0, version = ?, fingerprint = '',
+				    head = 0, last_error = NULL,
+				    phase = IF(segment = ?, 'starting', 'standby'),
+				    owner = IF(segment = ?, owner, NULL),
+				    heartbeat = IF(segment = ?, `+nowMS+`, heartbeat)
+				WHERE name = ?`,
+				newVersion, l.Segment, l.Segment, l.Segment, l.Name,
+			); err != nil {
+				return fmt.Errorf("mysql: reset checkpoints of %q: %w", l.Name, err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM projection_dead_letters WHERE projection = ?`, l.Name); err != nil {
+				return fmt.Errorf("mysql: clear dead letters of %q: %w", l.Name, err)
+			}
+
+			// Their segments' rows go with them, by ON DELETE CASCADE.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM projection_replays WHERE name = ?`, l.Name); err != nil {
+				return fmt.Errorf("mysql: clear replay requests of %q: %w", l.Name, err)
+			}
+
+			// Every rebuild requested so far is served by this one. A request
+			// made after this statement waits for the row and stays pending.
+			if _, err := tx.ExecContext(ctx, `UPDATE projection_rebuilds SET done = requested WHERE name = ?`, l.Name); err != nil {
+				return fmt.Errorf("mysql: mark rebuild requests of %q done: %w", l.Name, err)
+			}
+
+			return nil
+		})
+		if locked || !isMySQLError(err, errLockWaitTimeout) || ctx.Err() != nil {
 			return err
 		}
-
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE projection_segments
-			SET replay_until = GREATEST(replay_until, position), position = 0, version = ?, fingerprint = '',
-			    head = 0, last_error = NULL,
-			    phase = IF(segment = ?, 'starting', 'standby'),
-			    owner = IF(segment = ?, owner, NULL),
-			    heartbeat = IF(segment = ?, `+nowMS+`, heartbeat)
-			WHERE name = ?`,
-			newVersion, l.Segment, l.Segment, l.Segment, l.Name,
-		); err != nil {
-			return fmt.Errorf("mysql: reset checkpoints of %q: %w", l.Name, err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM projection_dead_letters WHERE projection = ?`, l.Name); err != nil {
-			return fmt.Errorf("mysql: clear dead letters of %q: %w", l.Name, err)
-		}
-
-		// Their segments' rows go with them, by ON DELETE CASCADE.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM projection_replays WHERE name = ?`, l.Name); err != nil {
-			return fmt.Errorf("mysql: clear replay requests of %q: %w", l.Name, err)
-		}
-
-		// Every rebuild requested so far is served by this one. A request
-		// made after this statement waits for the row and stays pending.
-		if _, err := tx.ExecContext(ctx, `UPDATE projection_rebuilds SET done = requested WHERE name = ?`, l.Name); err != nil {
-			return fmt.Errorf("mysql: mark rebuild requests of %q done: %w", l.Name, err)
-		}
-
-		return nil
-	})
+	}
 }
 
 // lockOwned locks l's segment row for the rest of tx, or returns
@@ -287,7 +320,7 @@ func (s *ProjectionStore) SaveStatus(ctx context.Context, l projection.Lease, st
 			UPDATE projection_segments
 			SET phase = ?, head = ?, last_error = ?, heartbeat = `+nowMS+`
 			WHERE name = ? AND segment = ?`,
-			status.Phase.String(), status.Head, nullString(status.LastError), l.Name, l.Segment,
+			status.Phase.String(), status.Head, nullText(status.LastError), l.Name, l.Segment,
 		); err != nil {
 			return fmt.Errorf("mysql: save status of %q segment %d: %w", l.Name, l.Segment, err)
 		}
@@ -487,7 +520,7 @@ func (s *ProjectionStore) FailRebuild(ctx context.Context, l projection.Lease, r
 
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE projection_rebuilds SET failed = ?, error = ? WHERE name = ? AND failed <= ?`,
-			requested, errMsg, l.Name, requested,
+			requested, text(errMsg), l.Name, requested,
 		); err != nil {
 			return fmt.Errorf("mysql: fail rebuild %d of %q: %w", requested, l.Name, err)
 		}
@@ -522,7 +555,7 @@ func (s *ProjectionStore) SaveDeadLetter(ctx context.Context, l projection.Lease
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO projection_dead_letters (projection, segment, global_position, stream_id, event_type, error, skipped_at)
 		VALUES (?, ?, ?, ?, ?, ?, `+nowMS+`)`,
-		l.Name, l.Segment, d.Position, d.StreamID, d.EventType, d.Error,
+		l.Name, l.Segment, d.Position, d.StreamID, d.EventType, text(d.Error),
 	); err != nil {
 		return fmt.Errorf("mysql: save dead letter of %q segment %d at %d: %w", l.Name, l.Segment, d.Position, err)
 	}
@@ -625,13 +658,23 @@ func (s *ProjectionStore) RequestReplay(ctx context.Context, name, streamID stri
 			return nil
 		}
 
-		res, err := tx.ExecContext(ctx, `INSERT INTO projection_replays (name, stream_id) VALUES (?, ?)`, name, streamID)
+		// Not an AUTO_INCREMENT: MySQL 5.7 forgets that counter when it
+		// restarts and hands out the numbers of deleted requests again, while
+		// a caller may still wait for one.
+		if _, err := tx.ExecContext(ctx, `UPDATE projection_replay_counter SET last = last + 1 WHERE id = 1`); err != nil {
+			return fmt.Errorf("mysql: request replay of %q stream %q: %w", name, streamID, err)
+		}
+
+		var id uint64
+		err = tx.QueryRowContext(ctx, `SELECT last FROM projection_replay_counter WHERE id = 1 FOR UPDATE`).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("mysql: request replay of %q stream %q: projection_replay_counter has no row with id 1; apply Schema", name, streamID)
+		}
 		if err != nil {
 			return fmt.Errorf("mysql: request replay of %q stream %q: %w", name, streamID, err)
 		}
 
-		id, err := res.LastInsertId()
-		if err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO projection_replays (id, name, stream_id) VALUES (?, ?, ?)`, id, name, streamID); err != nil {
 			return fmt.Errorf("mysql: request replay of %q stream %q: %w", name, streamID, err)
 		}
 
@@ -649,7 +692,7 @@ func (s *ProjectionStore) RequestReplay(ctx context.Context, name, streamID stri
 			return fmt.Errorf("mysql: request replay of %q stream %q: %w", name, streamID, err)
 		}
 
-		n = uint64(id)
+		n = id
 		return nil
 	})
 	return n, err
@@ -711,7 +754,7 @@ func (s *ProjectionStore) FinishReplay(ctx context.Context, l projection.Lease, 
 
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE projection_replay_segments SET done = TRUE, error = ? WHERE replay = ? AND segment = ?`,
-			nullString(errMsg), number, l.Segment,
+			nullText(errMsg), number, l.Segment,
 		); err != nil {
 			return fmt.Errorf("mysql: finish replay %d of %q segment %d: %w", number, l.Name, l.Segment, err)
 		}
@@ -806,12 +849,4 @@ func (s *ProjectionStore) ReplayResult(ctx context.Context, name string, number 
 	}
 
 	return pending, errs, nil
-}
-
-func nullString(s string) any {
-	if s == "" {
-		return nil
-	}
-
-	return s
 }

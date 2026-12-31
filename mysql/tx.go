@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -12,6 +13,7 @@ import (
 // The MySQL error numbers the package acts on.
 const (
 	errDuplicateEntry  = 1062
+	errLockWaitTimeout = 1205
 	errDeadlock        = 1213
 	errNoSuchSavepoint = 1305
 )
@@ -76,6 +78,18 @@ func runTx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {
 		return fmt.Errorf("mysql: commit transaction: %w", err)
 	}
 	return nil
+}
+
+// text returns s for a text column. MySQL refuses invalid UTF-8 there, which
+// an error message can hold, so text replaces it.
+func text(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
+// nullText is text for a column that is NULL when there is none.
+func nullText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return text(s)
 }
 
 type txKey struct{}

@@ -3,7 +3,9 @@ package mysql
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -42,6 +44,32 @@ func NewAutomationStore(db *sql.DB) *AutomationStore {
 	return &AutomationStore{db: db}
 }
 
+// maxKeyLen is the size of the segment_key column in bytes. InnoDB limits
+// what an index can hold, so the column cannot take every key.
+const maxKeyLen = 512
+
+// columnKey returns what the segment_key column holds for key: key itself,
+// or for one that is too long its start and its SHA-256 hash. longKey is
+// then what long_key holds.
+func columnKey(key string) string {
+	if len(key) <= maxKeyLen {
+		return key
+	}
+
+	sum := sha256.Sum256([]byte(key))
+	hash := hex.EncodeToString(sum[:])
+
+	return key[:maxKeyLen-len(hash)] + hash
+}
+
+func longKey(key string) any {
+	if len(key) <= maxKeyLen {
+		return nil
+	}
+
+	return key
+}
+
 // segment is a candidate row as Acquire reads it.
 type segment struct {
 	key, group   string
@@ -60,7 +88,7 @@ func (s *AutomationStore) Acquire(ctx context.Context, name, owner string, candi
 	var res automation.AcquireResult
 
 	// Drop repeated keys, keeping the first, as memory.AutomationStore does,
-	// and sort the rest by key: the order Acquire locks rows in.
+	// and sort the rest by column key: the order Acquire locks rows in.
 	seen := make(map[string]bool, len(candidates))
 	cands := make([]automation.Segment, 0, len(candidates))
 
@@ -71,7 +99,7 @@ func (s *AutomationStore) Acquire(ctx context.Context, name, owner string, candi
 		}
 	}
 
-	slices.SortFunc(cands, func(a, b automation.Segment) int { return strings.Compare(a.Key, b.Key) })
+	slices.SortFunc(cands, func(a, b automation.Segment) int { return strings.Compare(columnKey(a.Key), columnKey(b.Key)) })
 
 	if len(cands) == 0 {
 		return res, nil
@@ -105,15 +133,15 @@ func (s *AutomationStore) Acquire(ctx context.Context, name, owner string, candi
 		// ON DUPLICATE KEY UPDATE locks an existing row too. A candidate
 		// without a group keeps the group it was recorded with.
 		for chunk := range slices.Chunk(cands, chunkSize) {
-			args := make([]any, 0, 4*len(chunk))
+			args := make([]any, 0, 5*len(chunk))
 
 			for _, c := range chunk {
-				args = append(args, name, c.Key, c.Group, now)
+				args = append(args, name, columnKey(c.Key), longKey(c.Key), c.Group, now)
 			}
 
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO automation_segments (name, segment_key, group_key, first_seen)
-				VALUES `+strings.Repeat(",(?, ?, ?, ?)", len(chunk))[1:]+`
+				INSERT INTO automation_segments (name, segment_key, long_key, group_key, first_seen)
+				VALUES `+strings.Repeat(",(?, ?, ?, ?, ?)", len(chunk))[1:]+`
 				ON DUPLICATE KEY UPDATE group_key = IF(VALUES(group_key) <> '', VALUES(group_key), group_key)`,
 				args...,
 			); err != nil {
@@ -133,11 +161,11 @@ func (s *AutomationStore) Acquire(ctx context.Context, name, owner string, candi
 			args = append(args, name)
 
 			for _, c := range chunk {
-				args = append(args, c.Key)
+				args = append(args, columnKey(c.Key))
 			}
 
 			rows, err := tx.QueryContext(ctx, `
-				SELECT segment_key, group_key, epoch,
+				SELECT COALESCE(long_key, segment_key), group_key, epoch,
 				       owner <> '' AND lease_until > `+nowMS+`,
 				       paused_until > `+nowMS+`,
 				       first_seen, last_served
@@ -238,7 +266,7 @@ func (s *AutomationStore) Acquire(ctx context.Context, name, owner string, candi
 		args = append(args, owner, ttl.Milliseconds(), name)
 
 		for _, sg := range grant {
-			args = append(args, sg.key)
+			args = append(args, columnKey(sg.key))
 		}
 
 		if _, err := tx.ExecContext(ctx, `
@@ -270,7 +298,7 @@ func (s *AutomationStore) Renew(ctx context.Context, held []automation.SegmentLe
 		_, err := tx.ExecContext(ctx, `
 			UPDATE automation_segments SET lease_until = `+nowMS+` + ?
 			WHERE name = ? AND segment_key = ?`,
-			ttl.Milliseconds(), held[i].Name, held[i].Key,
+			ttl.Milliseconds(), held[i].Name, columnKey(held[i].Key),
 		)
 		return err
 	})
@@ -298,7 +326,7 @@ func (s *AutomationStore) Release(ctx context.Context, rel []automation.ReleaseR
 			    paused_until = IF(? > 0, GREATEST(paused_until, `+nowMS+` + ?), paused_until),
 			    last_served = IF(?, `+nowMS+`, last_served)
 			WHERE name = ? AND segment_key = ?`,
-			rr.DeferFor.Milliseconds(), rr.DeferFor.Milliseconds(), rr.Served, rr.Lease.Name, rr.Lease.Key,
+			rr.DeferFor.Milliseconds(), rr.DeferFor.Milliseconds(), rr.Served, rr.Lease.Name, columnKey(rr.Lease.Key),
 		)
 		return err
 	})
@@ -324,7 +352,7 @@ func (s *AutomationStore) fenced(ctx context.Context, ls []automation.SegmentLea
 	}
 
 	slices.SortFunc(order, func(a, b int) int {
-		return cmp.Or(strings.Compare(ls[a].Name, ls[b].Name), strings.Compare(ls[a].Key, ls[b].Key))
+		return cmp.Or(strings.Compare(ls[a].Name, ls[b].Name), strings.Compare(columnKey(ls[a].Key), columnKey(ls[b].Key)))
 	})
 	var lost []automation.SegmentLease
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
@@ -337,7 +365,7 @@ func (s *AutomationStore) fenced(ctx context.Context, ls []automation.SegmentLea
 				SELECT lease_until > `+nowMS+` FROM automation_segments
 				WHERE name = ? AND segment_key = ? AND owner = ? AND epoch = ?
 				FOR UPDATE`,
-				l.Name, l.Key, l.Owner, int64(l.Epoch),
+				l.Name, columnKey(l.Key), l.Owner, int64(l.Epoch),
 			).Scan(&alive)
 			if errors.Is(err, sql.ErrNoRows) || err == nil && live && !alive {
 				continue
@@ -373,10 +401,10 @@ func (s *AutomationStore) fenced(ctx context.Context, ls []automation.SegmentLea
 // keeps a longer pause that is already set.
 func (s *AutomationStore) Defer(ctx context.Context, name, key string, d time.Duration) error {
 	if _, err := execRetry(ctx, s.db, `
-		INSERT INTO automation_segments (name, segment_key, first_seen, paused_until)
-		VALUES (?, ?, `+nowMS+`, `+nowMS+` + ?)
+		INSERT INTO automation_segments (name, segment_key, long_key, group_key, first_seen, paused_until)
+		VALUES (?, ?, ?, '', `+nowMS+`, `+nowMS+` + ?)
 		ON DUPLICATE KEY UPDATE paused_until = GREATEST(paused_until, VALUES(paused_until))`,
-		name, key, d.Milliseconds(),
+		name, columnKey(key), longKey(key), d.Milliseconds(),
 	); err != nil {
 		return fmt.Errorf("mysql: defer %q segment %q: %w", name, key, err)
 	}
@@ -390,7 +418,7 @@ func (s *AutomationStore) DeferredFor(ctx context.Context, name, key string) (ti
 	err := s.db.QueryRowContext(ctx, `
 		SELECT GREATEST(paused_until - `+nowMS+`, 0) FROM automation_segments
 		WHERE name = ? AND segment_key = ?`,
-		name, key,
+		name, columnKey(key),
 	).Scan(&ms)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
@@ -454,8 +482,8 @@ func (s *AutomationStore) SaveStatus(ctx context.Context, name string, st automa
 		    phase = VALUES(phase), waiting_for = VALUES(waiting_for),
 		    processed = VALUES(processed), failed = VALUES(failed), deferred = VALUES(deferred),
 		    last_error = VALUES(last_error), heartbeat = VALUES(heartbeat), ttl_ms = VALUES(ttl_ms)`,
-		name, st.Owner, int(st.Phase), st.WaitingFor, int64(st.Processed), int64(st.Failed), int64(st.Deferred),
-		st.LastError, ttl.Milliseconds(),
+		name, st.Owner, int(st.Phase), text(st.WaitingFor), int64(st.Processed), int64(st.Failed), int64(st.Deferred),
+		text(st.LastError), ttl.Milliseconds(),
 	); err != nil {
 		return fmt.Errorf("mysql: save status %q: %w", name, err)
 	}
@@ -503,12 +531,11 @@ func (s *AutomationStore) LoadStatuses(ctx context.Context, name string) ([]auto
 // LoadSegments implements [automation.Store].
 func (s *AutomationStore) LoadSegments(ctx context.Context, name string) ([]automation.SegmentState, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT segment_key, group_key,
+		SELECT COALESCE(long_key, segment_key), group_key,
 		       IF(owner <> '' AND lease_until > `+nowMS+`, owner, ''),
 		       GREATEST(paused_until - `+nowMS+`, 0)
 		FROM automation_segments
-		WHERE name = ?
-		ORDER BY segment_key`,
+		WHERE name = ?`,
 		name,
 	)
 	if err != nil {
@@ -532,6 +559,9 @@ func (s *AutomationStore) LoadSegments(ctx context.Context, name string) ([]auto
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("mysql: load segments %q: %w", name, err)
 	}
+
+	// MySQL sorts on the first max_sort_length bytes only.
+	slices.SortFunc(out, func(a, b automation.SegmentState) int { return strings.Compare(a.Key, b.Key) })
 
 	return out, nil
 }

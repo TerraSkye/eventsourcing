@@ -28,7 +28,7 @@ if err := mysql.CreateTables(ctx, db); err != nil {
 
 `CreateTables` runs `mysql.Schema` (also shipped as `mysql/schema.sql`) one statement at a time and is idempotent. To run `Schema` in a single `Exec` instead, the DSN needs `multiStatements=true`. The schema has the tables as this release uses them, and adds no column to a table an earlier release created: when upgrading, run the `ALTER TABLE` statements the changelog lists for each release in between.
 
-If you copy the SQL into your migrations, keep the `INSERT` into `event_append_lock`: `Save` fails without that row.
+If you copy the SQL into your migrations, keep the two `INSERT` statements: `Save` fails without the row in `event_append_lock`, and `ReplayStream` without the one in `projection_replay_counter`.
 
 The server needs InnoDB and a strict SQL mode, both MySQL's defaults.
 
@@ -56,7 +56,7 @@ They share `db`, which belongs to the caller: `EventStore.Close` does not close 
 
 ## Projection store
 
-`ProjectionStore` runs every batch in one transaction, so a handler's writes and the checkpoint commit together: exactly-once for writes made through `mysql.Tx(ctx)`. It locks the segment's row for the whole batch, so a slow batch delays a takeover rather than losing its work. Claims are fenced by owner and epoch, and time is the database's clock in UTC.
+`ProjectionStore` runs every batch in one transaction, so a handler's writes and the checkpoint commit together: exactly-once for writes made through `mysql.Tx(ctx)`. It locks the segment's row for the whole batch, so a slow batch delays a takeover rather than losing its work. Claims are fenced by owner and epoch, and time is the database's clock in UTC. A rebuild waits for batches in progress, also past `innodb_lock_wait_timeout`. A projection name holds at most 255 bytes.
 
 !!! warning "Do not outlive the transaction"
     MySQL can end a transaction without being asked. A deadlock rolls back **all** of it, so a handler must return the errors it gets from `mysql.Tx(ctx)`. DDL commits it, and `TRUNCATE` counts as DDL, so empty a table in `Reset` with `DELETE`. When a handler or `Reset` carries on after either, the store returns an error and does not move the checkpoint, but what was written outside the transaction stays.
